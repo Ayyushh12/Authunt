@@ -1,0 +1,284 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    /* Deep OLED Black Background */
+    --background: 240 10% 2%;
+    --foreground: 0 0% 98%;
+    
+    /* Slightly elevated surfaces */
+    --card: 240 5% 5%;
+    --card-foreground: 0 0% 98%;
+    --popover: 240 5% 5%;
+    --popover-foreground: 0 0% 98%;
+    
+    /* Premium electric blue accent (Apple/Samsung style) */
+    --primary: 212 100% 50%;
+    --primary-foreground: 0 0% 100%;
+    
+    /* Subtle secondary surfaces */
+    --secondary: 240 5% 10%;
+    --secondary-foreground: 0 0% 98%;
+    --muted: 240 5% 15%;
+    --muted-foreground: 240 5% 65%;
+    --accent: 240 5% 12%;
+    --accent-foreground: 0 0% 98%;
+    
+    /* Semantic colors */
+    --destructive: 0 84% 60%;
+    --destructive-foreground: 0 0% 100%;
+    --success: 142 71% 45%;
+    --success-foreground: 0 0% 100%;
+    --warning: 40 90% 50%;
+    --warning-foreground: 0 0% 0%;
+    --critical: 0 84% 60%;
+    --critical-foreground: 0 0% 100%;
+    
+    /* Very subtle borders */
+    --border: 240 5% 14%;
+    --input: 240 5% 16%;
+    --ring: 212 100% 50%;
+    --radius: 0.75rem;
+    
+    /* Terminal styling */
+    --terminal-bg: 240 10% 1%;
+    --terminal-text: 142 71% 45%;
+    --terminal-cursor: 212 100% 50%;
+    
+    /* Glassmorphism variables */
+    --glass-bg: 240 5% 6%;
+    --glass-border: 240 5% 16%;
+    
+    /* Sidebar styling */
+    --sidebar-background: 240 10% 2%;
+    --sidebar-foreground: 0 0% 98%;
+    --sidebar-primary: 212 100% 50%;
+    --sidebar-primary-foreground: 0 0% 100%;
+    --sidebar-accent: 240 5% 10%;
+    --sidebar-accent-foreground: 0 0% 98%;
+    --sidebar-border: 240 5% 12%;
+    --sidebar-ring: 212 100% 50%;
+  }
+
+  * {
+    @apply border-border;
+  }
+
+  .pb-safe {
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  ::selection {
+    background: hsl(217 91% 60% / 0.3);
+    color: hsl(210 40% 98%);
+  }
+}
+
+/* ═══════════════════════════════════════════
+   GLASS CARD SYSTEM
+   ═══════════════════════════════════════════ */
+.glass-card {
+  @apply bg-glass-bg/60 border border-glass-border rounded-2xl;
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.4), inset 0 1px 1px 0 rgba(255, 255, 255, 0.05);
+  transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: transform, box-shadow;
+}
+
+.glass-card:hover {
+  box-shadow: 0 12px 40px 0 rgba(0, 0, 0, 0.5), inset 0 1px 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+/* Apple-like Tactile Feedback */
+button, 
+.interactive-element,
+a,
+[role="button"] {
+  transition: transform 0.1s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.2s ease, background-color 0.2s ease, box-shadow 0.2s ease;
+  will-change: transform;
+}
+
+button:active:not(:disabled),
+.interactive-element:active,
+a:active,
+[role="button"]:active {
+  transform: scale(0.96);
+}
+
+/* ═══════════════════════════════════════════
+   SCROLLBAR — Thin, minimal, professional
+   ═══════════════════════════════════════════ */
+.custom-scrollbar::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb {
+  background: hsl(215 16% 22% / 0.5);
+  border-radius: 4px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: hsl(215 16% 30%);
+}
+
+/* Firefox */
+.custom-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: hsl(215 16% 22% / 0.5) transparent;
+}
+
+/* ═══════════════════════════════════════════
+   TERMINAL
+   ═══════════════════════════════════════════ */
+.terminal-container {
+  @apply rounded-xl border border-border/25 overflow-hidden;
+  background: hsl(222 47% 3.5%);
+  font-feature-settings: "liga" 0, "calt" 0;
+}
+
+.terminal-container pre {
+  tab-size: 4;
+}
+
+/* ═══════════════════════════════════════════
+   ANIMATIONS
+   ═══════════════════════════════════════════ */
+@keyframes scan-pulse {
+
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@keyframes fade-in-custom {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.995);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+@keyframes glow-pulse {
+
+  0%,
+  100% {
+    box-shadow: 0 0 4px hsl(217 91% 60% / 0.15);
+  }
+
+  50% {
+    box-shadow: 0 0 12px hsl(217 91% 60% / 0.3);
+  }
+}
+
+.animate-scan-pulse {
+  animation: scan-pulse 1.8s ease-in-out infinite;
+  will-change: opacity;
+}
+
+.fade-in {
+  animation: fade-in-custom 0.3s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.shimmer {
+  background: linear-gradient(90deg,
+      transparent 0%,
+      hsl(215 16% 22% / 0.3) 50%,
+      transparent 100%);
+  background-size: 200% 100%;
+  animation: shimmer 2s infinite;
+}
+
+/* ═══════════════════════════════════════════
+   SEVERITY SYSTEM
+   ═══════════════════════════════════════════ */
+.severity-glow-critical {
+  box-shadow: 0 0 0 1px hsl(0 72% 51% / 0.2), 0 0 10px hsl(0 72% 51% / 0.1);
+}
+
+.severity-glow-high {
+  box-shadow: 0 0 0 1px hsl(25 95% 53% / 0.2), 0 0 8px hsl(25 95% 53% / 0.08);
+}
+
+.severity-glow-success {
+  box-shadow: 0 0 0 1px hsl(142 71% 45% / 0.2), 0 0 8px hsl(142 71% 45% / 0.08);
+}
+
+/* ═══════════════════════════════════════════
+   CONFIDENCE BARS (CSS Variable driven)
+   ═══════════════════════════════════════════ */
+.confidence-bar {
+  transition: width 0.6s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+/* ═══════════════════════════════════════════
+   BUTTON / INPUT REFINEMENTS
+   ═══════════════════════════════════════════ */
+input:focus,
+textarea:focus,
+select:focus {
+  outline: none;
+  box-shadow: 0 0 0 2px hsl(217 91% 60% / 0.2);
+}
+
+button:focus-visible {
+  outline: 2px solid hsl(217 91% 60% / 0.5);
+  outline-offset: 2px;
+}
+
+/* ═══════════════════════════════════════════
+   LAYOUT UTILITIES — Prevent overflow/cutoff
+   ═══════════════════════════════════════════ */
+.truncate-safe {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+/* Ensure grid children don't overflow */
+.grid>* {
+  min-width: 0;
+  min-height: 0;
+}
+
+/* ═══════════════════════════════════════════
+   TOOLTIP Z-INDEX
+   ═══════════════════════════════════════════ */
+[data-radix-popper-content-wrapper] {
+  z-index: 9999 !important;
+}

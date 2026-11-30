@@ -1,0 +1,532 @@
+
+import { callAI, extractJSON } from '../ai-provider.js';
+
+const corsHeaders = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+};
+
+// Technology-specific wordlists for adaptive generation
+const techWordlists: Record<string, { high: string[]; medium: string[]; low: string[] }> = {
+  wordpress: {
+    high: [
+      '/wp-admin', '/wp-admin/', '/wp-login.php', '/wp-admin/admin.php',
+      '/wp-admin/admin-ajax.php', '/wp-content/', '/wp-includes/',
+      '/wp-config.php', '/wp-config.php.bak', '/wp-config.php.old',
+      '/xmlrpc.php', '/wp-json/', '/wp-json/wp/v2/users',
+    ],
+    medium: [
+      '/wp-admin/install.php', '/wp-admin/setup-config.php', '/wp-admin/upgrade.php',
+      '/wp-admin/maint/', '/wp-admin/network/', '/wp-admin/plugins.php',
+      '/readme.html', '/license.txt', '/wp-admin/options-general.php',
+      '/wp-admin/users.php', '/wp-admin/themes.php',
+    ],
+    low: [
+      '/wp-content/debug.log', '/wp-content/uploads/', '/wp-content/backup/',
+      '/wp-content/cache/', '/wp-content/backups/', '/wp-snapshots/',
+      '/.wp-config.php.swp', '/wp-config.php~', '/wp-config.bak',
+    ],
+  },
+  magento: {
+    high: [
+      '/admin', '/admin/', '/index.php/admin', '/admin/index.php',
+      '/backend', '/backend/', '/magento_admin', '/store_admin',
+      '/adminhtml/', '/admin_xxxxx', '/panel',
+    ],
+    medium: [
+      '/index.php/admin/dashboard', '/admin/cms', '/admin/catalog',
+      '/downloader/', '/var/log/', '/var/report/', '/app/etc/local.xml',
+      '/app/etc/env.php', '/magento/admin', '/index.php/rss/',
+    ],
+    low: [
+      '/app/etc/local.xml.bak', '/var/export/', '/media/import/',
+      '/staging/', '/dev/', '/errors/', '/lib/',
+    ],
+  },
+  laravel: {
+    high: [
+      '/admin', '/admin/', '/admin/login', '/login', '/dashboard',
+      '/nova', '/nova/', '/nova/login', '/telescope', '/telescope/',
+      '/horizon', '/horizon/', '/log-viewer', '/filament', '/filament/',
+    ],
+    medium: [
+      '/api/admin', '/api/dashboard', '/_debugbar', '/storage/',
+      '/logs/', '/vendor/', '/.env', '/.env.backup', '/.env.local',
+      '/config/', '/bootstrap/cache/', '/artisan',
+    ],
+    low: [
+      '/storage/logs/laravel.log', '/storage/framework/sessions/',
+      '/.env.example', '/composer.json', '/composer.lock',
+      '/phpunit.xml', '/webpack.mix.js',
+    ],
+  },
+  drupal: {
+    high: [
+      '/admin', '/admin/', '/user/login', '/user', '/user/',
+      '/admin/content', '/admin/structure', '/admin/config',
+    ],
+    medium: [
+      '/admin/modules', '/admin/people', '/admin/reports',
+      '/sites/default/settings.php', '/sites/default/files/',
+      '/update.php', '/install.php', '/CHANGELOG.txt',
+    ],
+    low: [
+      '/sites/default/settings.php.bak', '/sites/all/modules/',
+      '/misc/', '/profiles/', '/scripts/',
+    ],
+  },
+  joomla: {
+    high: [
+      '/administrator', '/administrator/', '/administrator/index.php',
+      '/admin', '/admin/', '/index.php/administrator',
+    ],
+    medium: [
+      '/administrator/manifests/', '/libraries/', '/modules/',
+      '/configuration.php', '/configuration.php.bak', '/htaccess.txt',
+      '/web.config.txt', '/README.txt',
+    ],
+    low: [
+      '/administrator/logs/', '/cache/', '/tmp/',
+      '/logs/', '/images/', '/media/',
+    ],
+  },
+  django: {
+    high: [
+      '/admin', '/admin/', '/admin/login', '/admin/login/',
+      '/accounts/login/', '/api/admin/', '/dashboard/',
+    ],
+    medium: [
+      '/static/admin/', '/media/', '/__debug__/',
+      '/settings.py', '/urls.py', '/manage.py',
+    ],
+    low: [
+      '/static/', '/staticfiles/', '/media/uploads/',
+      '/.env', '/requirements.txt', '/Pipfile',
+    ],
+  },
+  express: {
+    high: [
+      '/admin', '/admin/', '/dashboard', '/api/admin',
+      '/auth/login', '/login', '/api/auth/',
+    ],
+    medium: [
+      '/api/', '/api/v1/', '/api/users', '/api/config',
+      '/swagger', '/swagger-ui/', '/api-docs/',
+    ],
+    low: [
+      '/debug/', '/logs/', '/status/', '/health/',
+      '/package.json', '/node_modules/', '/.env',
+    ],
+  },
+  php: {
+    high: [
+      '/admin', '/admin/', '/admin.php', '/login.php', '/administrator/',
+      '/phpmyadmin/', '/pma/', '/myadmin/', '/mysql/', '/dbadmin/',
+    ],
+    medium: [
+      '/adminer.php', '/adminer/', '/phpinfo.php', '/info.php',
+      '/test.php', '/config.php', '/config/', '/includes/',
+      '/inc/', '/class/', '/classes/',
+    ],
+    low: [
+      '/config.php.bak', '/config.old', '/backup/', '/bak/',
+      '/old/', '/test/', '/dev/', '/debug/',
+    ],
+  },
+  aspnet: {
+    high: [
+      '/admin', '/admin/', '/administrator', '/login.aspx',
+      '/default.aspx', '/admin.aspx', '/admincp/',
+    ],
+    medium: [
+      '/web.config', '/applicationhost.config', '/elmah.axd',
+      '/trace.axd', '/App_Data/', '/bin/',
+    ],
+    low: [
+      '/web.config.bak', '/web.config.old', '/backup/',
+      '/logs/', '/temp/', '/scripts/',
+    ],
+  },
+  nginx: {
+    high: [
+      '/nginx_status', '/status', '/server-status',
+    ],
+    medium: [
+      '/.well-known/', '/healthz', '/ready',
+    ],
+    low: [
+      '/stub_status',
+    ],
+  },
+  apache: {
+    high: [
+      '/server-status', '/server-info', '/.htaccess',
+    ],
+    medium: [
+      '/.htpasswd', '/cgi-bin/', '/icons/',
+    ],
+    low: [
+      '/manual/', '/doc/',
+    ],
+  },
+};
+
+// Comprehensive static wordlist - Tier 1 (High confidence)
+const staticTier1 = [
+  '/admin', '/admin/', '/administrator', '/administrator/', '/admin/login',
+  '/admin/login.php', '/admin/login.html', '/admin/index.php', '/admin/index.html',
+  '/login', '/login.php', '/login.html', '/dashboard', '/dashboard/',
+  '/wp-admin', '/wp-admin/', '/wp-login.php', '/admin.php', '/admin.html',
+  '/adminpanel', '/adminpanel/', '/panel', '/panel/', '/cpanel', '/cpanel/',
+  '/controlpanel', '/controlpanel/', '/phpmyadmin', '/phpmyadmin/',
+  '/myadmin', '/myadmin/', '/manager', '/manager/', '/user/login',
+  '/auth/login', '/signin', '/sign-in', '/siteadmin', '/webadmin',
+  '/cms/admin', '/cms/login', '/portal/admin', '/secure/admin',
+];
+
+// Static Tier 2 (Medium confidence)
+const staticTier2 = [
+  '/backend', '/backend/', '/admin-panel', '/admin_panel', '/adminarea',
+  '/admin_area', '/admin-area', '/site-admin', '/site_admin', '/web-admin',
+  '/moderator', '/moderator/', '/modcp', '/admincp', '/admin_cp', '/admin-cp',
+  '/cms', '/cms/', '/cms/login', '/portal', '/portal/', '/staff', '/staff/',
+  '/console', '/console/', '/manage', '/manage/', '/secure', '/secure/',
+  '/directadmin', '/directadmin/', '/control', '/control/', '/adm', '/adm/',
+  '/administer', '/administer/', '/sysadmin', '/sysadmin/', '/system-admin',
+  '/administration', '/administration/', '/bb-admin', '/bb-admin/',
+  '/member-admin', '/member_admin', '/fileadmin', '/fileadmin/',
+  '/typo3', '/nova', '/telescope', '/horizon', '/log-viewer',
+  '/api/admin', '/api/dashboard', '/api/auth', '/api/login',
+];
+
+// Static Tier 3 (Lower confidence + Infrastructure/Zero-day discovery)
+const staticTier3 = [
+  '/internal', '/internal/', '/private', '/private/', '/auth', '/auth/',
+  '/root', '/root/', '/maintenance', '/maintenance/', '/config', '/config/',
+  '/configuration', '/setup', '/setup/', '/install', '/install/',
+  '/tools', '/tools/', '/system', '/system/', '/master', '/master/',
+  '/super-admin', '/super_admin', '/superadmin', '/power-user', '/power_user',
+  '/account', '/account/', '/accounts', '/user-admin', '/user_admin',
+  '/useradmin', '/users', '/users/', '/members', '/members/',
+  '/support', '/support/', '/helpdesk', '/database', '/database/',
+  '/db', '/db/', '/sql', '/files', '/uploads', '/upload',
+  '/ccms/', '/ccms/login.php', '/webmaster/', '/websvn/',
+  // Infrastructure discovery (zero-day / misconfiguration)
+  '/actuator', '/actuator/env', '/actuator/health', '/actuator/mappings',
+  '/actuator/configprops', '/actuator/beans', '/actuator/heapdump',
+  '/graphql', '/graphiql', '/playground', '/altair',
+  '/swagger-ui.html', '/swagger-ui/', '/swagger.json', '/api-docs',
+  '/v2/api-docs', '/v3/api-docs', '/openapi.json', '/redoc',
+  '/server-status', '/server-info', '/nginx_status',
+  // CI/CD & DevOps exposure
+  '/jenkins', '/jenkins/', '/ci', '/ci/', '/bamboo', '/travis',
+  '/gitlab', '/gitlab/', '/.gitlab-ci.yml',
+  // Container/Orchestration
+  '/portainer', '/portainer/', '/kubernetes', '/k8s', '/rancher',
+  '/grafana', '/grafana/', '/kibana', '/kibana/', '/prometheus',
+  // Database admin tools
+  '/phpmyadmin', '/phpmyadmin/', '/pma/', '/adminer.php', '/adminer/',
+  '/pgadmin/', '/mongo-express/', '/redis-commander/',
+  // Monitoring & Debug
+  '/health', '/healthz', '/ready', '/metrics', '/debug', '/debug/',
+  '/_debugbar', '/__debug__/', '/_profiler/', '/trace',
+  '/elmah.axd', '/trace.axd', '/phpinfo.php', '/info.php',
+  // API versioning
+  '/api/', '/api/v1/', '/api/v2/', '/api/v3/',
+  '/api/v1/admin', '/api/v2/admin', '/api/internal/',
+];
+
+// Sensitive files for backup/config discovery - Tier 3
+const sensitiveFilePaths = [
+  '/.env', '/.env.local', '/.env.production', '/.env.backup',
+  '/.git/config', '/.git/HEAD', '/.gitignore',
+  '/config.php', '/config.php.bak', '/config.php.old', '/config.php~',
+  '/settings.php', '/settings.php.bak', '/wp-config.php', '/wp-config.php.bak',
+  '/configuration.php', '/configuration.php.bak',
+  '/web.config', '/web.config.bak', '/applicationhost.config',
+  '/database.yml', '/database.yml.bak', '/secrets.yml',
+  '/composer.json', '/composer.lock', '/package.json', '/package-lock.json',
+  '/.htaccess', '/.htpasswd', '/htpasswd.bak',
+  '/backup.sql', '/backup.zip', '/backup.tar.gz', '/backup.sql.gz',
+  '/dump.sql', '/database.sql', '/db.sql', '/mysql.sql',
+  '/debug.log', '/error.log', '/access.log', '/app.log',
+  '/.DS_Store', '/Thumbs.db', '/desktop.ini',
+  '/.vscode/settings.json', '/.idea/workspace.xml',
+  '/phpinfo.php', '/info.php', '/test.php', '/debug.php',
+  '/readme.md', '/README.md', '/CHANGELOG.md', '/INSTALL.md',
+  '/robots.txt', '/sitemap.xml', '/crossdomain.xml',
+];
+
+// Domain-based path generator
+function generateDomainSpecificPaths(domain: string): { high: string[]; medium: string[]; low: string[] } {
+  const parts = domain.split('.');
+  const name = parts[0].replace(/[^a-z0-9]/gi, '');
+
+  const high: string[] = [];
+  const medium: string[] = [];
+  const low: string[] = [];
+
+  // Generate based on domain name
+  if (name && name.length > 2) {
+    high.push(`/${name}-admin`, `/${name}_admin`, `/${name}/admin`);
+    medium.push(`/${name}-panel`, `/${name}_panel`, `/${name}-login`);
+    low.push(
+      `/${name}-backend`, `/${name}_dashboard`, `/${name}-control`,
+      `/${name}admin`, `/${name}panel`, `/${name}cp`,
+      `/${name}_old`, `/${name}_bak`, `/${name}_backup`,
+    );
+
+    // Year-based variations (common pattern)
+    const currentYear = new Date().getFullYear();
+    for (let year = currentYear; year >= currentYear - 3; year--) {
+      low.push(`/${name}${year}`, `/${name}_${year}`, `/admin_${year}`);
+    }
+  }
+
+  return { high, medium, low };
+}
+
+// Calculate entropy score for deduplication
+function calculateSimilarity(path1: string, path2: string): number {
+  const p1 = path1.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const p2 = path2.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+  if (p1 === p2) return 1;
+
+  const longer = p1.length > p2.length ? p1 : p2;
+  const shorter = p1.length > p2.length ? p2 : p1;
+
+  if (longer.includes(shorter)) return 0.8;
+
+  let matches = 0;
+  for (let i = 0; i < shorter.length; i++) {
+    if (longer.includes(shorter[i])) matches++;
+  }
+
+  return matches / longer.length;
+}
+
+// Remove highly similar paths (entropy filtering)
+function deduplicateWithEntropy(paths: string[], threshold: number = 0.9): string[] {
+  const result: string[] = [];
+
+  for (const path of paths) {
+    let isDuplicate = false;
+    for (const existing of result) {
+      if (calculateSimilarity(path, existing) >= threshold) {
+        isDuplicate = true;
+        break;
+      }
+    }
+    if (!isDuplicate) {
+      result.push(path);
+    }
+  }
+
+  return result;
+}
+
+export const handler = async (req: Request): Promise<Response> => {
+  if (req.method === 'OPTIONS') {
+    return new Response(null, { headers: corsHeaders });
+  }
+
+  try {
+    const { domain, techFingerprint } = await req.json();
+
+    if (!domain) {
+      return new Response(
+        JSON.stringify({ error: 'Domain is required' }),
+        { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
+
+    console.log(`[AuthHunt] Generating unlimited adaptive wordlist for: ${domain}`);
+
+    // PHASE 1: Static baseline paths (always included)
+    let tier1Paths = [...staticTier1];
+    let tier2Paths = [...staticTier2];
+    let tier3Paths = [...staticTier3];
+    let tier4Paths = [...sensitiveFilePaths];
+
+    // PHASE 2: Technology-driven expansion (MANDATORY)
+    const detectedTechs: string[] = [];
+
+    if (techFingerprint) {
+      const techKeys = Object.keys(techWordlists);
+      const techSignals = [
+        techFingerprint.cms?.toLowerCase(),
+        techFingerprint.backend?.toLowerCase(),
+        techFingerprint.framework?.toLowerCase(),
+        ...(techFingerprint.technologies || []).map((t: string) => t.toLowerCase()),
+      ].filter(Boolean);
+
+      for (const tech of techKeys) {
+        if (techSignals.some((s: string) => s && s.includes(tech))) {
+          detectedTechs.push(tech);
+          const techPaths = techWordlists[tech];
+          tier1Paths.push(...techPaths.high);
+          tier2Paths.push(...techPaths.medium);
+          tier3Paths.push(...techPaths.low);
+        }
+      }
+
+      console.log(`[AuthHunt] Tech-based expansion: ${detectedTechs.join(', ') || 'none detected'}`);
+    }
+
+    // PHASE 3: Domain-specific generation
+    const domainPaths = generateDomainSpecificPaths(domain);
+    tier1Paths.push(...domainPaths.high);
+    tier2Paths.push(...domainPaths.medium);
+    tier4Paths.push(...domainPaths.low);
+
+    // PHASE 4: AI-powered contextual synthesis (UNLIMITED)
+    const techContext = detectedTechs.length > 0
+      ? `Detected technologies: ${detectedTechs.join(', ')}. Server: ${techFingerprint?.server || 'unknown'}. Backend: ${techFingerprint?.backend || 'unknown'}. CMS: ${techFingerprint?.cms || 'none'}. Framework: ${techFingerprint?.framework || 'none'}. Generate technology-specific admin panel paths, known CVE endpoints, and misconfigurations for these EXACT technologies.`
+      : 'No specific technology detected. Generate broad reconnaissance paths covering top 20 CMS/frameworks.';
+
+    const prompt = `You are an ELITE PENETRATION TESTER and RED TEAM OPERATOR. Generate a COMPREHENSIVE, TARGETED list of discovery paths for "${domain}".
+
+CONTEXT:
+${techContext}
+
+CRITICAL METHODOLOGY — THINK LIKE AN ATTACKER:
+1. Consider the domain name "${domain}" — derive custom admin paths from it (e.g. if domain is "shopify.com", try /shopify-admin, /${domain.split('.')[0]}-admin, /${domain.split('.')[0]}/admin)
+2. Think about what CMS/framework this site likely uses based on technology signals
+3. Generate paths that expose MISCONFIGURATIONS, not just standard admin panels
+4. Include paths that reveal INFORMATION LEAKAGE (debug info, stack traces, config dumps)
+5. Include ZERO-DAY style paths: Spring Boot Actuator, Laravel Ignition, Next.js _next, Vercel config, Cloud SSRF metadata
+6. Include API documentation paths: /swagger-ui, /redoc, /api-docs, /openapi.json, /graphql/playground
+
+CATEGORIES TO COVER (generate 20+ paths per category):
+
+TIER 1 — HIGH PROBABILITY:
+- Standard admin panels (admin, administrator, backend, control, cpanel, webmaster)
+- CMS-specific paths based on detected technology
+- Authentication endpoints (login, signin, auth, oauth, sso, saml, cas)
+- Known vulnerable endpoints for detected framework version
+- Password reset / account recovery endpoints
+
+TIER 2 — MEDIUM PROBABILITY:
+- API endpoints with versioning (/api/v1/, /api/v2/, /api/v3/, /graphql, /swagger, /rest/)
+- Cloud metadata endpoints (/metadata, /.well-known/, /server-status, /server-info)
+- Debug/profiler endpoints (debug, _debugbar, profiler, phpinfo, trace, _profiler)
+- Environment-specific paths (staging, dev, test, sandbox, canary, uat, qa, preprod)
+- CI/CD exposure (jenkins, gitlab, github, bamboo, travis, circleci, drone)
+- Monitoring endpoints (/metrics, /prometheus, /grafana, /kibana, /health, /status)
+
+TIER 3 — LOW PROBABILITY (DEEP RECON):
+- Backup/archive discovery (*.bak, *.old, *.backup, *.orig, *.swp, *.save)
+- Hidden/dot-file paths (.admin, .secret, .internal, .hidden, .config)
+- Infrastructure endpoints (actuator, health, metrics, status, info, jolokia)
+- Docker/Kubernetes endpoints (portainer, kubernetes, k8s, rancher, helm)
+- Database admin tools (phpmyadmin, adminer, pgadmin, mongo-express, redis-commander)
+- Domain-derived custom paths based on "${domain}"
+- Source code/version exposure (.git/HEAD, .svn/entries, .hg/dirstate, .bzr)
+
+Respond ONLY with valid JSON:
+{
+  "highProbability": ["path1", "path2", ...],
+  "mediumProbability": ["path1", "path2", ...],
+  "lowProbability": ["path1", "path2", ...],
+  "reasoning": "Brief explanation of generation strategy"
+}`;
+
+    let aiWordlist: { highProbability: string[]; mediumProbability: string[]; lowProbability: string[]; reasoning: string } = {
+      highProbability: [],
+      mediumProbability: [],
+      lowProbability: [],
+      reasoning: 'Static wordlist only — AI not available'
+    };
+
+    // PHASE 4: AI-powered contextual synthesis via callAI (multi-provider fallback)
+    const aiResult = await callAI({
+      purpose: 'Wordlist Generation',
+      maxTokens: 4096,
+      temperature: 0.7,
+      messages: [
+        {
+          role: 'system',
+          content: 'You are an elite cybersecurity reconnaissance tool. Respond with ONLY valid JSON. No markdown fences, no explanation, no thinking. Just raw JSON object.'
+        },
+        { role: 'user', content: prompt }
+      ],
+    });
+
+    if (aiResult.success) {
+      try {
+        const cleaned = extractJSON(aiResult.content);
+        aiWordlist = JSON.parse(cleaned);
+        console.log(`[AuthHunt] AI generated via ${aiResult.provider}/${aiResult.model}: high=${aiWordlist.highProbability?.length || 0}, med=${aiWordlist.mediumProbability?.length || 0}, low=${aiWordlist.lowProbability?.length || 0}`);
+      } catch (parseError) {
+        console.error('[AuthHunt] Failed to parse AI response:', aiResult.content.slice(0, 200));
+      }
+    } else {
+      console.log('[AuthHunt] AI unavailable, using static wordlist only');
+    }
+
+    // Merge AI paths with static paths
+    const cleanPath = (p: string) => {
+      const cleaned = p.startsWith('/') ? p : `/${p}`;
+      return cleaned.replace(/\/+$/, '').replace(/\/+/g, '/');
+    };
+
+    tier1Paths.push(...(aiWordlist.highProbability || []).map(cleanPath));
+    tier2Paths.push(...(aiWordlist.mediumProbability || []).map(cleanPath));
+    tier3Paths.push(...(aiWordlist.lowProbability || []).map(cleanPath));
+
+    // PHASE 5: Entropy-based deduplication (not count-based)
+    tier1Paths = deduplicateWithEntropy([...new Set(tier1Paths)], 0.85);
+    tier2Paths = deduplicateWithEntropy([...new Set(tier2Paths)], 0.85);
+    tier3Paths = deduplicateWithEntropy([...new Set(tier3Paths)], 0.85);
+    tier4Paths = deduplicateWithEntropy([...new Set(tier4Paths)], 0.90);
+
+    // Remove tier 2/3/4 duplicates from tier 1
+    const tier1Set = new Set(tier1Paths.map(p => p.toLowerCase()));
+    tier2Paths = tier2Paths.filter(p => !tier1Set.has(p.toLowerCase()));
+
+    const tier2Set = new Set(tier2Paths.map(p => p.toLowerCase()));
+    tier3Paths = tier3Paths.filter(p => !tier1Set.has(p.toLowerCase()) && !tier2Set.has(p.toLowerCase()));
+
+    const tier3Set = new Set(tier3Paths.map(p => p.toLowerCase()));
+    tier4Paths = tier4Paths.filter(p =>
+      !tier1Set.has(p.toLowerCase()) &&
+      !tier2Set.has(p.toLowerCase()) &&
+      !tier3Set.has(p.toLowerCase())
+    );
+
+    const totalPaths = tier1Paths.length + tier2Paths.length + tier3Paths.length + tier4Paths.length;
+
+    console.log(`[AuthHunt] Wordlist generated: Tier1=${tier1Paths.length}, Tier2=${tier2Paths.length}, Tier3=${tier3Paths.length}, Tier4=${tier4Paths.length}, Total=${totalPaths}`);
+
+    const result = {
+      highProbability: tier1Paths,
+      mediumProbability: tier2Paths,
+      lowProbability: tier3Paths,
+      experimentalProbability: tier4Paths,
+      totalPaths,
+      tiers: {
+        tier1: tier1Paths.length,
+        tier2: tier2Paths.length,
+        tier3: tier3Paths.length,
+        tier4: tier4Paths.length,
+      },
+      detectedTechnologies: detectedTechs,
+      reasoning: aiWordlist.reasoning || `Adaptive wordlist: ${detectedTechs.length} technologies detected, domain-specific paths generated, entropy-filtered for uniqueness.`,
+      generationMethod: 'adaptive-unlimited',
+      stopCondition: 'entropy-exhaustion',
+    };
+
+    return new Response(
+      JSON.stringify(result),
+      { headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+    );
+
+  } catch (error) {
+    console.error('[AuthHunt] Error generating wordlist:', error);
+    return new Response(
+      JSON.stringify({ error: error instanceof Error ? error.message : 'Failed to generate wordlist' }),
+      { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+    );
+  }
+}

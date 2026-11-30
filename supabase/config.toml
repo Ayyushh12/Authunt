@@ -1,0 +1,22 @@
+project_id = "lorvhyxhexlaejyhndfx"
+
+[functions.generate-wordlist]
+verify_jwt = false
+
+[functions.scan-paths]
+verify_jwt = false
+
+[functions.analyze-results]
+verify_jwt = false
+
+[functions.establish-baseline]
+verify_jwt = false
+
+[functions.fingerprint-tech]
+verify_jwt = false
+
+[functions.scan-sensitive-files]
+verify_jwt = false
+
+[functions.deep-intel]
+verify_jwt = false
