@@ -1,9 +1,17 @@
-# Revert Guide — 403 Bypasser & Login Intruder Improvements
+# Revert Guide — Security Engine Improvements
 
-This folder is the safety net for the changes made to the 403 bypasser and the
-login intruder. Nothing here is imported by the app at runtime.
+This folder is the safety net for the changes made to the 403 bypasser, login
+intruder, admin finder, sensitive-file finder, and AI analysis. Nothing here is
+imported by the app at runtime.
 
-## Baseline
+## Change sets
+
+| Change set | Baseline | Improvement commit |
+| --- | --- | --- |
+| 403 bypasser + login intruder | `a6d7539` | `3dcd0ac` |
+| Scan accuracy (admin/files/AI) | `85d4cca` | `4610eb1` |
+
+## Baseline (403 bypasser & login intruder)
 
 | Item | Value |
 | --- | --- |
@@ -12,6 +20,32 @@ login intruder. Nothing here is imported by the app at runtime.
 | Git tag | `baseline-pre-403-login-improvements` |
 | Legacy tag | `pre-403-login-improvements` |
 | Snapshot folder | `backup/pre-403-login-improvements/` (9 files) |
+
+## Baseline (scan accuracy)
+
+| Item | Value |
+| --- | --- |
+| Baseline commit | `85d4cca` — *docs(backup): record improvement commit sha in revert guide* |
+| Improvement commit | `4610eb1` — *fix(scan): accurate admin/file detection and guarded AI analysis* |
+| Git tag | `pre-scan-accuracy` |
+| Verification harness | `scripts/e2e-scan-accuracy.ts` |
+
+To revert **only** the scan-accuracy change after it has been committed:
+
+```powershell
+git revert --no-edit 4610eb1
+```
+
+To revert everything to the original v4.1 baseline (destructive):
+
+```powershell
+git reset --hard a6d7539
+```
+
+## Isolated revert without touching other work
+
+`git revert 4610eb1` is the safest choice: it preserves history and leaves the
+403 bypasser / login intruder improvements (`3dcd0ac`) in place.
 
 The snapshot files are byte-for-byte copies of the baseline versions. They were
 verified with SHA-256 before any edits.
