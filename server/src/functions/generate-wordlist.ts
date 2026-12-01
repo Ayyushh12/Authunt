@@ -332,7 +332,7 @@ export const handler = async (req: Request): Promise<Response> => {
   }
 
   try {
-    const { domain, techFingerprint } = await req.json();
+    const { domain, techFingerprint, apiKeys } = await req.json();
 
     if (!domain) {
       return new Response(
@@ -444,6 +444,7 @@ Respond ONLY with valid JSON:
       purpose: 'Wordlist Generation',
       maxTokens: 4096,
       temperature: 0.7,
+      apiKeys,
       messages: [
         {
           role: 'system',
@@ -453,27 +454,76 @@ Respond ONLY with valid JSON:
       ],
     });
 
+    // Sanitise and validate AI output. The model is untrusted: it must never be
+    // able to inject absolute URLs, traversal, query strings, or non-strings
+    // into the scan list, and a malformed response must not abort the scan.
+    const MAX_AI_PATHS_PER_TIER = 400;
+    const sanitizePath = (input: unknown): string | null => {
+      if (typeof input !== 'string') return null;
+      let p = input.trim();
+      if (!p) return null;
+      // Reject absolute URLs, schemes, traversal, and protocol-relative paths.
+      if (/^[a-z][a-z0-9+.-]*:\/\//i.test(p)) return null;
+      if (p.startsWith('//')) return null;
+      if (p.includes('..')) return null;
+      // Drop query strings / fragments — they are not valid wordlist entries.
+      p = p.split('#')[0].split('?')[0].trim();
+      if (!p) return null;
+      if (!p.startsWith('/')) p = `/${p}`;
+      p = p.replace(/\/{2,}/g, '/');
+      if (p.length > 200) return null;
+      // Must look like a path of safe characters.
+      if (!/^\/[A-Za-z0-9._~\-\/%+@]*$/.test(p)) return null;
+      return p.replace(/\/+$/, '') || '/';
+    };
+
+    const toPathList = (value: unknown): string[] => {
+      if (!Array.isArray(value)) return [];
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const item of value) {
+        const clean = sanitizePath(item);
+        if (!clean) continue;
+        const key = clean.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(clean);
+        if (out.length >= MAX_AI_PATHS_PER_TIER) break;
+      }
+      return out;
+    };
+
     if (aiResult.success) {
       try {
         const cleaned = extractJSON(aiResult.content);
-        aiWordlist = JSON.parse(cleaned);
-        console.log(`[AuthHunt] AI generated via ${aiResult.provider}/${aiResult.model}: high=${aiWordlist.highProbability?.length || 0}, med=${aiWordlist.mediumProbability?.length || 0}, low=${aiWordlist.lowProbability?.length || 0}`);
+        const parsed = cleaned ? JSON.parse(cleaned) : null;
+        if (parsed && typeof parsed === 'object') {
+          aiWordlist = {
+            highProbability: toPathList((parsed as any).highProbability),
+            mediumProbability: toPathList((parsed as any).mediumProbability),
+            lowProbability: toPathList((parsed as any).lowProbability),
+            reasoning: typeof (parsed as any).reasoning === 'string'
+              ? (parsed as any).reasoning.slice(0, 1000)
+              : '',
+          };
+          console.log(`[AuthHunt] AI generated via ${aiResult.provider}/${aiResult.model}: high=${aiWordlist.highProbability.length}, med=${aiWordlist.mediumProbability.length}, low=${aiWordlist.lowProbability.length}`);
+        }
       } catch (parseError) {
-        console.error('[AuthHunt] Failed to parse AI response:', aiResult.content.slice(0, 200));
+        console.error('[AuthHunt] Failed to parse AI response:', String(aiResult.content).slice(0, 200));
       }
     } else {
       console.log('[AuthHunt] AI unavailable, using static wordlist only');
     }
 
-    // Merge AI paths with static paths
+    // Merge AI paths with static paths (already sanitised above).
     const cleanPath = (p: string) => {
       const cleaned = p.startsWith('/') ? p : `/${p}`;
       return cleaned.replace(/\/+$/, '').replace(/\/+/g, '/');
     };
 
-    tier1Paths.push(...(aiWordlist.highProbability || []).map(cleanPath));
-    tier2Paths.push(...(aiWordlist.mediumProbability || []).map(cleanPath));
-    tier3Paths.push(...(aiWordlist.lowProbability || []).map(cleanPath));
+    tier1Paths.push(...aiWordlist.highProbability.map(cleanPath));
+    tier2Paths.push(...aiWordlist.mediumProbability.map(cleanPath));
+    tier3Paths.push(...aiWordlist.lowProbability.map(cleanPath));
 
     // PHASE 5: Entropy-based deduplication (not count-based)
     tier1Paths = deduplicateWithEntropy([...new Set(tier1Paths)], 0.85);

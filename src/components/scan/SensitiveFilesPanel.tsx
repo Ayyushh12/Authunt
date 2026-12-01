@@ -79,12 +79,15 @@ export function SensitiveFilesPanel({ files }: SensitiveFilesPanelProps) {
 
   // Validation display for files
   const getValidationDisplay = (file: SensitiveFileResult) => {
+    const confidence = file.confidenceScore || 0;
     const checks = [
-      { label: 'MIME valid', active: !file.mimeType.includes('text/html') || file.path.includes('phpinfo') },
-      { label: `Entropy: ${file.entropy?.toFixed(1) || '?'}`, active: (file.entropy || 0) > 3 },
-      { label: 'Content verified', active: file.isValid },
+      { label: `Verified ${confidence ? `${confidence}%` : ''}`.trim(), active: file.isValid && confidence >= 45 },
+      { label: `Entropy ${file.entropy?.toFixed(1) ?? '?'}`, active: (file.entropy || 0) > 3 },
+      {
+        label: file.mimeType ? file.mimeType.split(';')[0].replace('application/', 'app/') : 'MIME ?',
+        active: !!file.mimeType && !file.mimeType.includes('text/html'),
+      },
     ];
-    
     return checks;
   };
 

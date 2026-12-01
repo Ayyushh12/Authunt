@@ -11,7 +11,6 @@ import { ReportExport } from '@/components/scan/ReportExport';
 import { BypassPanel } from '@/components/scan/BypassPanel';
 import { IntruderPanel } from '@/components/scan/IntruderPanel';
 import { AdvancedPanel } from '@/components/scan/advanced/AdvancedPanel';
-import { SettingsTab } from '@/components/scan/SettingsTab';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useScan } from '@/hooks/useScan';
 import { generatePDFReport } from '@/lib/pdfExport';

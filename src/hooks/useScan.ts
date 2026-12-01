@@ -160,7 +160,14 @@ export function useScan() {
     abortControllerRef.current = new AbortController();
     isAbortedRef.current = false;
 
-    const normalizedDomain = domain.replace(/^https?:\/\//, '').replace(/\/+$/, '').toLowerCase();
+    // Normalise to a bare host[:port]. Users often paste a full URL with a path
+    // or query; keeping it would build broken probe URLs.
+    const normalizedDomain = domain
+      .trim()
+      .replace(/^[a-z][a-z0-9+.-]*:\/\//i, '')
+      .split(/[\/?#]/)[0]
+      .replace(/\/+$/, '')
+      .toLowerCase();
 
     const modeLabels = {
       admin: '🛡 Admin Panels Only',
@@ -277,7 +284,12 @@ export function useScan() {
         const { data: wordlistData, error: wordlistError } = await localApi.invoke('generate-wordlist', {
           body: {
             domain: normalizedDomain,
-            techFingerprint
+            techFingerprint,
+            apiKeys: {
+              gemini: useSettingsStore.getState().geminiApiKey,
+              groq: useSettingsStore.getState().groqApiKey,
+              nvidia: useSettingsStore.getState().nvidiaApiKey,
+            },
           },
         });
 
@@ -333,7 +345,7 @@ export function useScan() {
       let totalValidated = 0;
       let totalFiltered = 0;
       let wafDetections = 0;
-      const batchSize = 5;
+      const batchSize = Math.max(1, Math.min(20, useSettingsStore.getState().concurrency || 5));
 
       // ─── PHASE 4: Admin Panel Discovery ─────────────────────
       if (scanMode === 'admin' || scanMode === 'both') {
@@ -564,10 +576,16 @@ export function useScan() {
         setState(prev => ({ ...prev, status: 'sensitive', progress: fileProgress }));
         addLog(filePhaseLabel, 'sensitive');
         addLog('─'.repeat(56), 'info');
-        addLog('[PIPELINE] MIME check → Entropy analysis → Keyword match → Baseline → Classify', 'analysis');
+        addLog('[PIPELINE] Request → Redirect → Baseline → Signature → Confidence', 'analysis');
 
         const additionalPaths: string[] = [];
         const loadedWordlists = state.loadedWordlists;
+
+        // In files-only mode the admin engine never runs, so user-supplied
+        // custom paths must be handed to the file scanner directly.
+        if (scanMode === 'files' && customPaths.length > 0) {
+          additionalPaths.push(...customPaths.slice(0, 1000));
+        }
 
         if (loadedWordlists) {
           if (loadedWordlists.logFiles) additionalPaths.push(...loadedWordlists.logFiles.slice(0, 150));
@@ -606,6 +624,8 @@ export function useScan() {
               let buffer = '';
               let currentEvent = '';
               let finalData: unknown = null;
+              let streamError: string | null = null;
+              let reportedTotal = 0;
 
               while (true) {
                 const { done, value } = await reader.read();
@@ -613,7 +633,7 @@ export function useScan() {
                   buffer += decoder.decode(value, { stream: !done });
                 }
 
-                const lines = buffer.split('\n');
+                const lines = buffer.split(/\r?\n/);
                 buffer = lines.pop() || '';
 
                 for (const line of lines) {
@@ -628,6 +648,7 @@ export function useScan() {
                         if (data.phase === 'baseline') {
                           addLog(`[BASELINE] ${msg}`, 'info');
                         } else if (data.phase === 'scanning' && data.tested > 0) {
+                          if (typeof data.total === 'number') reportedTotal = data.total;
                           // Update progress live
                           const pct = Math.round((data.tested / data.total) * 100);
                           setState(prev => ({
@@ -659,7 +680,8 @@ export function useScan() {
                       } else if (currentEvent === 'complete') {
                         finalData = data;
                       } else if (currentEvent === 'error') {
-                        addLog(`[WARNING] ${data.error || 'Scan error'}`, 'warning');
+                        streamError = data.error || 'Sensitive file scan failed';
+                        addLog(`[ERROR] ${streamError}`, 'error');
                       }
                     } catch { /* ignore parse errors */ }
                   }
@@ -668,7 +690,7 @@ export function useScan() {
                 if (done) {
                   // Process remaining buffer
                   if (buffer.trim()) {
-                    const remaining = buffer.split('\n');
+                    const remaining = buffer.split(/\r?\n/);
                     for (const line of remaining) {
                       if (line.startsWith('event: ')) {
                         currentEvent = line.slice(7).trim();
@@ -684,7 +706,16 @@ export function useScan() {
                 }
               }
 
-              return { data: finalData || { results: sensitiveFiles, scannedCount: sensitiveFiles.length }, error: null };
+              if (!finalData && streamError) {
+                return { data: null, error: new Error(streamError) };
+              }
+              const completed = finalData as { results?: SensitiveFileResult[]; scannedCount?: number } | null;
+              return {
+                data: completed
+                  ? { ...completed, scannedCount: completed.scannedCount ?? reportedTotal }
+                  : { results: sensitiveFiles, scannedCount: reportedTotal },
+                error: null,
+              };
             } else {
               // JSON fallback
               const data = await response.json();
@@ -716,23 +747,6 @@ export function useScan() {
             const medCount = sensitiveFiles.filter(f => f.severity === 'medium').length;
             const lowCount = sensitiveFiles.filter(f => f.severity === 'low').length;
             addLog(`[RESULT] Found ${sensitiveFiles.length} exposed files — 🔴${critCount} Critical | 🟠${highCount} High | 🟡${medCount} Medium | 🟢${lowCount} Low`, 'warning');
-
-            for (const file of sensitiveFiles) {
-              // Auto-download all found sensitive files
-              try {
-                const downloadUrl = file.path.startsWith('http') ? file.path : `https://${normalizedDomain}${file.path}`;
-                addLog(`[DOWNLOAD] Auto-downloading: ${file.path}`, 'intel');
-                const a = document.createElement('a');
-                a.href = downloadUrl;
-                a.target = '_blank';
-                a.download = file.path.split('/').pop() || 'sensitive_file';
-                document.body.appendChild(a);
-                a.click();
-                document.body.removeChild(a);
-              } catch (err) {
-                console.error('Failed to auto-download:', err);
-              }
-            }
           } else {
             addLog('[RESULT] No exposed sensitive files detected', 'success');
           }
@@ -788,6 +802,10 @@ export function useScan() {
           nvidia: settings.nvidiaApiKey
         };
 
+        // Counts must reflect unique validated endpoints, not per-attempt
+        // duplicates created by overlapping scan phases.
+        totalValidated = foundPaths.filter(r => r.isValidAdmin).length;
+
         const { data: analysisData, error: analysisError } = await localApi.invoke('analyze-results', {
           body: {
             domain: normalizedDomain,
@@ -798,6 +816,13 @@ export function useScan() {
             sensitiveFiles,
             deepIntel,
             apiKeys,
+            scanStats: {
+              scanned: aiPaths.length + customPaths.length + intelPathsScanned,
+              filtered: totalFiltered,
+              validated: totalValidated,
+              wafBlocked: wafDetections,
+              sensitiveFound: sensitiveFiles.length,
+            },
           },
         });
 
@@ -896,6 +921,23 @@ export function useScan() {
 }
 
 // Process a single result with evidence-based logging
+function resultKey(path: string): string {
+  return (path || '').split('?')[0].replace(/\/+$/, '').toLowerCase() || '/';
+}
+
+// Global de-duplication: the same endpoint can surface from AI, custom, intel,
+// and recursive phases. Keep one row per path, preferring the highest
+// confidence version so counts and UI cards stay accurate.
+function pushUniqueResult(list: ScanResult[], result: ScanResult): void {
+  const key = resultKey(result.path);
+  const idx = list.findIndex(r => resultKey(r.path) === key);
+  if (idx === -1) {
+    list.push(result);
+  } else if ((result.confidenceScore || 0) > (list[idx].confidenceScore || 0)) {
+    list[idx] = result;
+  }
+}
+
 function processResult(
   result: ScanResult,
   source: 'ai' | 'wordlist' | 'tech' | 'intel',
@@ -926,7 +968,7 @@ function processResult(
     addLog(`  [CLASSIFICATION] ${result.finalClassification || 'VERIFIED'}`, 'classification');
     addLog(`  [EVIDENCE] ${result.confidenceReason}`, 'evidence');
     addLog(`  [RESULT] ✓✓ VERIFIED (${result.confidenceScore}%) [${source}]`, 'success', result.statusCode, result.confidenceScore);
-    foundPaths.push(result);
+    pushUniqueResult(foundPaths, result);
   } else if (result.isValidAdmin && result.confidenceScore && result.confidenceScore >= 50) {
     addLog(`[REQUEST] ${result.path}`, 'request');
     if (chainDisplay) {
@@ -934,9 +976,9 @@ function processResult(
     }
     addLog(`  [EVIDENCE] ${result.confidenceReason}`, 'evidence');
     addLog(`  [RESULT] ✓ PROBABLE (${result.confidenceScore}%) [${source}]`, 'warning', result.statusCode, result.confidenceScore);
-    foundPaths.push(result);
+    pushUniqueResult(foundPaths, result);
   } else if (result.isValidAdmin) {
     addLog(`[REQUEST] ${result.path} → REVIEW (${result.confidenceScore}%) [${source}]`, 'scan', result.statusCode, result.confidenceScore);
-    foundPaths.push(result);
+    pushUniqueResult(foundPaths, result);
   }
 }

@@ -12,6 +12,8 @@ interface AIRequest {
     messages: AIMessage[];
     maxTokens?: number;
     temperature?: number;
+    /** Hard wall-clock budget for the whole provider cascade (ms). */
+    overallMs?: number;
     apiKeys?: {
         gemini?: string;
         groq?: string;
@@ -27,7 +29,7 @@ interface AIResponse {
     latencyMs: number;
 }
 
-const TIMEOUT_MS = 20000; // 20s — prevent Vercel 60s hard timeout
+const TIMEOUT_MS = 15000; // 15s per provider — keeps the cascade inside serverless limits
 
 // ── JSON Extraction Utility ──
 export function extractJSON(text: string): string {
@@ -93,8 +95,8 @@ async function fetchWithRetry(url: string, options: RequestInit, providerName: s
 
     if (resp.status === 429) {
         // Rate limited — wait and retry once
-        console.warn(`[AI] ${providerName} rate limited (429), retrying in 2.5s...`);
-        await new Promise(resolve => setTimeout(resolve, 2500));
+        console.warn(`[AI] ${providerName} rate limited (429), retrying in 1.5s...`);
+        await new Promise(resolve => setTimeout(resolve, 1500));
         const retryResp = await fetch(url, {
             ...options,
             signal: createTimeoutSignal(TIMEOUT_MS),
@@ -135,7 +137,7 @@ async function tryGemini(messages: AIMessage[], maxTokens: number, temperature: 
             body.systemInstruction = { parts: [{ text: systemMsg.content }] };
         }
 
-        const MODEL = 'gemini-3.6-flash';
+        const MODEL = (globalThis as any).process?.env?.GEMINI_MODEL || 'gemini-3.6-flash';
         const resp = await fetchWithRetry(
             `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent?key=${key}`,
             {
@@ -180,7 +182,7 @@ async function tryGroq(messages: AIMessage[], maxTokens: number, temperature: nu
 
     try {
         const start = Date.now();
-        const MODEL = 'openai/gpt-oss-120b';
+        const MODEL = (globalThis as any).process?.env?.GROQ_MODEL || 'openai/gpt-oss-120b';
 
         const resp = await fetchWithRetry(
             'https://api.groq.com/openai/v1/chat/completions',
@@ -225,16 +227,18 @@ async function tryGroq(messages: AIMessage[], maxTokens: number, temperature: nu
 }
 
 // ══════════════════════════════════════════════════════════════
-// ══ Provider 3: NVIDIA NIM (Free tier — 40 RPM)
-// ══ Model: meta/llama-3.3-70b-instruct (still active)
+// ══ Provider 3: NVIDIA NIM (best-effort fallback)
+// ══ Override with NVIDIA_MODEL if your account exposes a different model.
 // ══════════════════════════════════════════════════════════════
 async function tryNvidia(messages: AIMessage[], maxTokens: number, temperature: number, apiKey?: string): Promise<AIResponse | null> {
-    const key = apiKey || (globalThis as any).process?.env?.NVIDIA_API_KEY;
+    const key = apiKey
+        || (globalThis as any).process?.env?.NVIDIA_API_KEY
+        || (globalThis as any).process?.env?.NVIDIA_NIM_API_KEY;
     if (!key || key.length < 10) return null;
 
     try {
         const start = Date.now();
-        const MODEL = 'meta/llama-3.3-70b-instruct';
+        const MODEL = (globalThis as any).process?.env?.NVIDIA_MODEL || 'mistralai/mistral-large-4-1t-a52b';
 
         const resp = await fetchWithRetry(
             'https://integrate.api.nvidia.com/v1/chat/completions',
@@ -290,6 +294,11 @@ export async function callAI(req: AIRequest): Promise<AIResponse> {
 
     console.log(`[AI] Request: ${req.purpose} (${msgs.length} messages, maxTokens=${maxTokens})`);
 
+    // Hard overall budget so a slow/dead provider chain can never push the
+    // serverless function past its timeout.
+    const overallBudget = req.overallMs ?? 40000;
+    const deadline = Date.now() + overallBudget;
+
     // Provider cascade: Gemini → Groq → NVIDIA
     const providers: Array<{ name: string; fn: () => Promise<AIResponse | null> }> = [
         { name: 'Gemini', fn: () => tryGemini(msgs, maxTokens, temperature, keys.gemini) },
@@ -298,8 +307,16 @@ export async function callAI(req: AIRequest): Promise<AIResponse> {
     ];
 
     for (const provider of providers) {
+        const remaining = deadline - Date.now();
+        if (remaining < 1500) {
+            console.warn(`[AI] Overall budget exhausted before ${provider.name}`);
+            break;
+        }
         try {
-            const result = await provider.fn();
+            const result = await Promise.race([
+                provider.fn(),
+                new Promise<null>(resolve => setTimeout(() => resolve(null), remaining)),
+            ]);
             if (result) {
                 console.log(`[AI] ✓ ${result.provider} → ${result.model} (${result.latencyMs}ms)`);
                 return result;

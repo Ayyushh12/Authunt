@@ -1,24 +1,57 @@
 
-
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'authorization, content-type',
 };
 
 interface BaselineFingerprint {
+  // Final status after redirects (kept for backwards compatibility)
   statusCode: number;
+  // Status of the very first request — this is what distinguishes a real 404
+  // from a catch-all login/homepage redirect.
+  firstStatusCode: number;
+  finalStatusCode: number;
   contentLength: number;
   title: string;
   htmlHash: string;
   headers: Record<string, string>;
+  // True only when the *first* response was 200 for a random path (custom 404 / SPA)
   isCustom404: boolean;
-  // Enhanced baseline fields
   bodySignature: string;
   commonPatterns: string[];
   body?: string;
+  // New soft-404 / catch-all metadata
+  isSoft404: boolean;
+  redirectLocation: string | null;
+  isCatchAllRedirect: boolean;
+  catchAllAuthRedirect: boolean;
+  notFoundTokens: string[];
 }
 
-// Hash function for content fingerprinting
+interface ProbeResult {
+  url: string;
+  firstStatusCode: number;
+  finalStatusCode: number;
+  finalUrl: string;
+  redirectLocation: string | null;
+  headers: Record<string, string>;
+  body: string;
+  firstBody: string;
+}
+
+const AUTH_URL_PATTERN = /(?:^|[\/._-])(login|log-in|signin|sign-in|signon|auth|sso|saml|oauth|session|account\/login)(?:[\/._-]|$)/i;
+
+const NOT_FOUND_TOKENS = [
+  'page not found',
+  'not found',
+  '404',
+  'does not exist',
+  'could not be found',
+  'no longer available',
+  'nothing here',
+  'oops',
+];
+
 function computeHash(str: string): string {
   let hash = 0;
   for (let i = 0; i < str.length; i++) {
@@ -29,19 +62,15 @@ function computeHash(str: string): string {
   return hash.toString(16);
 }
 
-// Extract title from HTML
 function extractTitle(html: string): string {
   const match = html.match(/<title[^>]*>([^<]+)<\/title>/i);
-  return match ? match[1].trim() : '';
+  return match ? match[1].trim().slice(0, 200) : '';
 }
 
-// Extract common 404 patterns from body
 function extractBodySignature(html: string): string {
-  // Normalize and extract key structural elements
   const lower = html.toLowerCase();
   const patterns: string[] = [];
 
-  // Check for common 404 indicators
   if (lower.includes('404')) patterns.push('404');
   if (lower.includes('not found')) patterns.push('not_found');
   if (lower.includes('page not found')) patterns.push('page_not_found');
@@ -50,7 +79,6 @@ function extractBodySignature(html: string): string {
   if (lower.includes('sorry')) patterns.push('sorry');
   if (lower.includes('oops')) patterns.push('oops');
 
-  // Extract main content area hash (more stable than full body)
   const mainMatch = html.match(/<main[^>]*>([\s\S]*?)<\/main>/i) ||
     html.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
   if (mainMatch) {
@@ -58,6 +86,135 @@ function extractBodySignature(html: string): string {
   }
 
   return patterns.join('|');
+}
+
+function extractNotFoundTokens(html: string): string[] {
+  const lower = html.toLowerCase();
+  return NOT_FOUND_TOKENS.filter(token => lower.includes(token)).slice(0, 6);
+}
+
+function isAuthUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return AUTH_URL_PATTERN.test(parsed.pathname + parsed.search);
+  } catch {
+    return AUTH_URL_PATTERN.test(url);
+  }
+}
+
+function makeAbsolute(location: string, origin: string, current: string): string {
+  if (location.startsWith('http://') || location.startsWith('https://')) return location;
+  if (location.startsWith('/')) return `${origin}${location}`;
+  try {
+    return new URL(location, current).toString();
+  } catch {
+    return `${origin}/${location}`;
+  }
+}
+
+// Fetch a path while recording the status of *every* hop manually.
+// The first-hop status is the only reliable way to tell "real 404" from
+// "catch-all redirect to login" or "SPA returns 200 for everything".
+async function probePath(domain: string, path: string): Promise<ProbeResult | null> {
+  const randomSuffix = `${Date.now()}_${Math.random().toString(36).slice(2)}`;
+  const probeUrl = `${path}${path.includes('?') ? '&' : '?'}authunt_probe=${randomSuffix}`;
+
+  for (const scheme of ['https', 'http']) {
+    const origin = `${scheme}://${domain}`;
+    let current = `${origin}${probeUrl}`;
+
+    try {
+      const first = await fetch(current, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(12000),
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.5',
+          'Cache-Control': 'no-cache',
+        },
+      });
+
+      const firstStatusCode = first.status;
+      const headers: Record<string, string> = {};
+      first.headers.forEach((value, key) => {
+        // Avoid set-cookie collisions; header names are lower-cased by undici
+        if (key.toLowerCase() === 'set-cookie') {
+          headers['set-cookie'] = `${headers['set-cookie'] || ''}${value}; `;
+        } else {
+          headers[key.toLowerCase()] = value;
+        }
+      });
+
+      let firstBody = '';
+      if (!(firstStatusCode >= 300 && firstStatusCode < 400)) {
+        try { firstBody = await first.text(); } catch { firstBody = ''; }
+      } else {
+        try { await first.text(); } catch { /* consume */ }
+      }
+
+      const redirectLocation = first.headers.get('location');
+      let finalStatusCode = firstStatusCode;
+      let finalUrl = current;
+      let body = firstBody;
+
+      // Follow up to 3 redirects to learn where the catch-all lands.
+      if (firstStatusCode >= 300 && firstStatusCode < 400 && redirectLocation) {
+        let next = makeAbsolute(redirectLocation, origin, current);
+        for (let hop = 0; hop < 3; hop++) {
+          if (!next.startsWith(origin)) {
+            // External redirect — record it but do not chase off-host.
+            finalUrl = next;
+            break;
+          }
+          try {
+            const resp = await fetch(next, {
+              method: 'GET',
+              redirect: 'manual',
+              signal: AbortSignal.timeout(10000),
+              headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+              },
+            });
+            finalStatusCode = resp.status;
+            finalUrl = next;
+            resp.headers.forEach((value, key) => {
+              if (!headers[key.toLowerCase()]) headers[key.toLowerCase()] = value;
+            });
+            const loc = resp.headers.get('location');
+            if (resp.status >= 300 && resp.status < 400 && loc) {
+              try { await resp.text(); } catch { /* consume */ }
+              next = makeAbsolute(loc, origin, next);
+              continue;
+            }
+            try { body = await resp.text(); } catch { body = ''; }
+            break;
+          } catch {
+            finalUrl = next;
+            break;
+          }
+        }
+      }
+
+      return {
+        url: `${origin}${path}`,
+        firstStatusCode,
+        finalStatusCode,
+        finalUrl,
+        redirectLocation,
+        headers,
+        body,
+        firstBody,
+      };
+    } catch {
+      // Try the next scheme (http) on connection failure.
+      continue;
+    }
+  }
+
+  return null;
 }
 
 export const handler = async (req: Request): Promise<Response> => {
@@ -77,91 +234,31 @@ export const handler = async (req: Request): Promise<Response> => {
 
     console.log(`[AuthHunt] Establishing baseline for ${domain}`);
 
-    // ENHANCED: Request multiple random non-existent paths with varying patterns
+    // Multiple random, non-existent paths with different shapes so catch-all
+    // routers and extension-specific handlers are both exercised.
     const randomPaths = [
-      `/this_should_not_exist_${Date.now()}`,
+      `/authunt-nonexistent-${Date.now()}`,
       `/random_nonexistent_${Math.random().toString(36).slice(2)}`,
-      `/fake_path_baseline_${Math.random().toString(36).slice(2)}`,
+      `/fake_path_baseline_${Math.random().toString(36).slice(2)}.html`,
       `/definitely-not-real-${Date.now()}.php`,
-      `/invented_directory_${Math.random().toString(36).slice(2)}/fake.html`,
+      `/invented_directory_${Math.random().toString(36).slice(2)}/fake.json`,
+      `/.authunt-missing-${Math.random().toString(36).slice(2)}`,
     ];
 
-    const baselineResults: BaselineFingerprint[] = [];
-
-    for (const path of randomPaths) {
-      let url = `https://${domain}${path}`;
-
-      try {
-        let controller = new AbortController();
-        let timeoutId = setTimeout(() => controller.abort(), 15000);
-        const headersConf = {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        };
-
-        const response = await fetch(url, {
-          method: 'GET',
-          redirect: 'follow',
-          signal: controller.signal,
-          headers: headersConf,
-        }).catch(async (e: any) => {
-          clearTimeout(timeoutId);
-          if (e?.name === 'AbortError' || e?.name === 'TimeoutError') throw e;
-          url = `http://${domain}${path}`;
-          controller = new AbortController();
-          timeoutId = setTimeout(() => controller.abort(), 15000);
-          return fetch(url, {
-            method: 'GET',
-            redirect: 'follow',
-            signal: controller.signal,
-            headers: headersConf,
-          });
-        });
-
-        const html = await response.text();
-        clearTimeout(timeoutId);
-        const contentLength = html.length;
-        const title = extractTitle(html);
-        const htmlHash = computeHash(html.slice(0, 5000));
-        const bodySignature = extractBodySignature(html);
-
-        const relevantHeaders: Record<string, string> = {};
-        response.headers.forEach((value, key) => {
-          if (['server', 'x-powered-by', 'content-type', 'x-frame-options'].includes(key.toLowerCase())) {
-            relevantHeaders[key.toLowerCase()] = value;
-          }
-        });
-
-        // If server returns 200 for non-existent path, it's using custom 404
-        const isCustom404 = response.status === 200;
-
-        // Extract common patterns for matching
-        const commonPatterns: string[] = [];
-        if (title) commonPatterns.push(`title:${title}`);
-        if (html.toLowerCase().includes('404')) commonPatterns.push('contains:404');
-        if (html.toLowerCase().includes('not found')) commonPatterns.push('contains:not_found');
-
-        baselineResults.push({
-          statusCode: response.status,
-          contentLength,
-          title,
-          htmlHash,
-          headers: relevantHeaders,
-          isCustom404,
-          bodySignature,
-          commonPatterns,
-          body: html.slice(0, 5000), // First 5KB for structural n-gram comparison
-        });
-      } catch (error) {
-        console.error(`[AuthHunt] Baseline error for ${path}:`, error);
-      }
+    const probes: ProbeResult[] = [];
+    // Probe in parallel: five sequential 12s requests could exceed the function
+    // timeout. Independent probes are safe to run together.
+    const probeResults = await Promise.all(randomPaths.map(path => probePath(domain, path)));
+    for (const probe of probeResults) {
+      if (probe) probes.push(probe);
     }
 
-    if (baselineResults.length === 0) {
-      // Return a synthetic baseline so the pipeline continues even if probes time out
+    if (probes.length === 0) {
       console.warn('[AuthHunt] All baseline probes failed — using synthetic fallback baseline');
       const syntheticBaseline: BaselineFingerprint = {
         statusCode: 404,
+        firstStatusCode: 404,
+        finalStatusCode: 404,
         contentLength: 0,
         title: '',
         htmlHash: 'synthetic-fallback',
@@ -169,6 +266,11 @@ export const handler = async (req: Request): Promise<Response> => {
         isCustom404: false,
         bodySignature: '',
         commonPatterns: [],
+        isSoft404: false,
+        redirectLocation: null,
+        isCatchAllRedirect: false,
+        catchAllAuthRedirect: false,
+        notFoundTokens: [],
       };
       return new Response(
         JSON.stringify({
@@ -182,42 +284,104 @@ export const handler = async (req: Request): Promise<Response> => {
       );
     }
 
-    // Use the most common result as baseline (voting mechanism)
-    const hashCounts = new Map<string, number>();
-    baselineResults.forEach(r => {
-      hashCounts.set(r.htmlHash, (hashCounts.get(r.htmlHash) || 0) + 1);
+    const redirectProbes = probes.filter(p => p.firstStatusCode >= 300 && p.firstStatusCode < 400);
+    const isCatchAllRedirect = redirectProbes.length === probes.length;
+    const catchAllAuthRedirect = isCatchAllRedirect && redirectProbes.every(p => {
+      const loc = p.redirectLocation || p.finalUrl;
+      return isAuthUrl(loc);
     });
 
-    let mostCommonHash = '';
+    // Choose the most representative probe. Prefer non-redirect probes for the
+    // content fingerprint; redirect-only sites use the first redirect.
+    const contentProbes = probes.filter(p => !(p.firstStatusCode >= 300 && p.firstStatusCode < 400));
+    const pool = contentProbes.length > 0 ? contentProbes : probes;
+
+    const bucketCounts = new Map<string, { count: number; probe: ProbeResult }>();
+    for (const probe of pool) {
+      const key = `${probe.firstStatusCode}:${computeHash(probe.body.slice(0, 5000))}`;
+      const existing = bucketCounts.get(key);
+      if (existing) existing.count++;
+      else bucketCounts.set(key, { count: 1, probe });
+    }
+    let chosen = pool[0];
     let maxCount = 0;
-    hashCounts.forEach((count, hash) => {
-      if (count > maxCount) {
-        maxCount = count;
-        mostCommonHash = hash;
+    bucketCounts.forEach(entry => {
+      if (entry.count > maxCount) {
+        maxCount = entry.count;
+        chosen = entry.probe;
       }
     });
 
-    const baseline = baselineResults.find(r => r.htmlHash === mostCommonHash) || baselineResults[0];
+    // For auth catch-all redirects the final page is a login screen shared by
+    // every path, so we must NOT fingerprint it as "not found". Use the tiny
+    // first-hop body instead so real protected paths are not silently filtered.
+    const fingerprintBody = catchAllAuthRedirect ? chosen.firstBody : chosen.body;
+    const title = extractTitle(fingerprintBody);
+    const htmlHash = computeHash(fingerprintBody.slice(0, 5000));
+    const bodySignature = extractBodySignature(fingerprintBody);
+    const notFoundTokens = extractNotFoundTokens(fingerprintBody);
 
-    // Check if all results are consistent (strong baseline)
-    const isConsistent = baselineResults.every(r =>
-      r.statusCode === baseline.statusCode &&
-      Math.abs(r.contentLength - baseline.contentLength) < 500 &&
-      r.htmlHash === baseline.htmlHash
+    const relevantHeaders: Record<string, string> = {};
+    for (const [key, value] of Object.entries(chosen.headers)) {
+      if (['server', 'x-powered-by', 'content-type', 'x-frame-options', 'location'].includes(key)) {
+        relevantHeaders[key] = value;
+      }
+    }
+
+    const isCustom404 = chosen.firstStatusCode === 200;
+    const isSoft404 = isCustom404;
+
+    const baseline: BaselineFingerprint = {
+      statusCode: chosen.firstStatusCode,
+      firstStatusCode: chosen.firstStatusCode,
+      finalStatusCode: chosen.finalStatusCode,
+      contentLength: fingerprintBody.length,
+      title,
+      htmlHash,
+      headers: relevantHeaders,
+      isCustom404,
+      bodySignature,
+      commonPatterns: [
+        ...(title ? [`title:${title}`] : []),
+        ...notFoundTokens.map(t => `contains:${t.replace(/\s+/g, '_')}`),
+      ],
+      body: fingerprintBody.slice(0, 5000),
+      isSoft404,
+      redirectLocation: chosen.redirectLocation,
+      isCatchAllRedirect,
+      catchAllAuthRedirect,
+      notFoundTokens,
+    };
+
+    const isConsistent = probes.every(p =>
+      p.firstStatusCode === baseline.firstStatusCode &&
+      (catchAllAuthRedirect || computeHash(p.body.slice(0, 5000)) === baseline.htmlHash)
     );
+    const consistencyRate = probes.filter(p =>
+      p.firstStatusCode === baseline.firstStatusCode &&
+      (catchAllAuthRedirect || computeHash(p.body.slice(0, 5000)) === baseline.htmlHash)
+    ).length / probes.length;
 
-    // Calculate baseline confidence
-    const consistencyRate = baselineResults.filter(r => r.htmlHash === baseline.htmlHash).length / baselineResults.length;
-
-    console.log(`[AuthHunt] Baseline: status=${baseline.statusCode}, custom404=${baseline.isCustom404}, consistent=${isConsistent}, confidence=${Math.round(consistencyRate * 100)}%`);
+    console.log(
+      `[AuthHunt] Baseline: first=${baseline.firstStatusCode} final=${baseline.finalStatusCode} ` +
+      `custom404=${baseline.isCustom404} catchAllRedirect=${isCatchAllRedirect} ` +
+      `catchAllAuth=${catchAllAuthRedirect} consistent=${isConsistent} ` +
+      `confidence=${Math.round(consistencyRate * 100)}%`
+    );
 
     return new Response(
       JSON.stringify({
         baseline,
         isConsistent,
-        samplesChecked: baselineResults.length,
+        samplesChecked: probes.length,
         consistencyRate: Math.round(consistencyRate * 100),
         patterns: baseline.commonPatterns,
+        redirectBehavior: {
+          isCatchAllRedirect,
+          catchAllAuthRedirect,
+          location: chosen.redirectLocation,
+          finalUrl: chosen.finalUrl,
+        },
       }),
       { headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
     );

@@ -19,6 +19,9 @@ interface SensitiveFileResult {
   entropy?: number;
   preview?: string;
   fullContent?: string;
+  confidenceScore?: number;
+  validationMethod?: string;
+  finalUrl?: string;
 }
 
 // Entropy calculation for credential detection
@@ -461,6 +464,328 @@ interface BaselineInfo {
   contentLength: number;
   title: string;
   statusCode: number;
+  // v5 fields
+  finalStatusCode?: number;
+  isSoft404?: boolean;
+  isCatchAllRedirect?: boolean;
+  catchAllAuthRedirect?: boolean;
+  redirectLocation?: string | null;
+  body?: string;
+}
+
+// ── Binary / archive helpers ──
+function hasBinaryBytes(bytes: Uint8Array): boolean {
+  const limit = Math.min(bytes.length, 4096);
+  for (let i = 0; i < limit; i++) {
+    if (bytes[i] === 0) return true;
+  }
+  return false;
+}
+
+function asciiAt(bytes: Uint8Array, offset: number, length: number): string {
+  let out = '';
+  for (let i = offset; i < Math.min(bytes.length, offset + length); i++) {
+    out += String.fromCharCode(bytes[i]);
+  }
+  return out;
+}
+
+function detectArchiveMagic(bytes: Uint8Array): string | null {
+  if (bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b &&
+    (bytes[2] === 0x03 || bytes[2] === 0x05 || bytes[2] === 0x07)) return 'zip';
+  if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) return 'gzip';
+  if (bytes.length >= 4 && asciiAt(bytes, 0, 4) === 'Rar!') return 'rar';
+  if (bytes.length >= 6 && bytes[0] === 0x37 && bytes[1] === 0x7a && bytes[2] === 0xbc && bytes[3] === 0xaf && bytes[4] === 0x27 && bytes[5] === 0x1c) return '7z';
+  if (bytes.length >= 16 && asciiAt(bytes, 0, 15) === 'SQLite format 3') return 'sqlite';
+  if (bytes.length >= 4 && asciiAt(bytes, 0, 4) === 'DIRC') return 'git-index';
+  return null;
+}
+
+function looksLikeHtml(body: string): boolean {
+  const head = body.slice(0, 3000).toLowerCase();
+  return head.includes('<!doctype html') || head.includes('<html') || head.includes('<head>');
+}
+
+// A generic "not found" / error page served with 200. Not a real file.
+function isGenericErrorPage(body: string): boolean {
+  const lower = body.toLowerCase();
+  if (lower.length > 4000) return false; // real content can mention these words
+  const strong = [
+    'page not found', 'the page you requested could not be found',
+    'does not exist', 'no such file', 'cannot be found',
+    'access denied', 'you are not authorized', 'request blocked',
+    'checking your browser', 'attention required',
+    'this page could not be found',
+  ];
+  return strong.some(token => lower.includes(token));
+}
+
+function isAuthLocation(location: string): boolean {
+  return /(?:^|[\/._?-])(login|log-in|signin|sign-in|signon|auth|sso|saml|oauth|session)(?:[\/._?=-]|$)/i.test(location);
+}
+
+function isHomeLocation(location: string): boolean {
+  try {
+    const parsed = new URL(location, 'https://placeholder.local');
+    const clean = parsed.pathname.replace(/\/+$/, '');
+    return clean === '' || clean === '/index' || clean === '/home' || clean === '/index.html' || clean === '/index.php';
+  } catch {
+    return false;
+  }
+}
+
+interface ContentVerdict {
+  valid: boolean;
+  score: number;
+  reason: string;
+  steps: string[];
+  method: string;
+}
+
+// Category-specific content validation. This is the core of false-positive
+// reduction: a URL that merely returns 200 is not a finding unless the body
+// actually looks like the file it claims to be.
+function validateContent(
+  fileInfo: typeof sensitiveFilePaths[0],
+  body: string,
+  bytes: Uint8Array,
+  archive: string | null,
+  contentType: string,
+  entropy: number
+): ContentVerdict {
+  const steps: string[] = [];
+  const lower = body.toLowerCase();
+  const pathLower = fileInfo.path.toLowerCase();
+  const html = looksLikeHtml(body);
+  const category = fileInfo.category;
+
+  let score = 0;
+  let reason = '';
+  let method = 'none';
+  let signatureHit = false;
+
+  const hit = (points: number, label: string, m: string) => {
+    score += points;
+    signatureHit = true;
+    if (!reason) reason = label;
+    if (!method || method === 'none') method = m;
+    steps.push(`✓ ${label}`);
+  };
+
+  // Hard reject: HTML pages for file types that must never be HTML.
+  const htmlAllowed = /(phpinfo|server-status|server-info|actuator|graphiql|graphql|swagger|api-docs|redoc|elmah|trace\.axd|_debugbar|_profiler|debug\/pprof|phpmyadmin|\/pma\/|adminer|manager\/html|_cat\/|_cluster\/)/i.test(fileInfo.path);
+  if (html && !htmlAllowed) {
+    return {
+      valid: false, score: 0,
+      reason: 'HTML document returned for a non-HTML file (custom/soft-404 page)',
+      steps: [...steps, '✗ Rejected: HTML response'], method: 'html-reject',
+    };
+  }
+
+  if (isGenericErrorPage(body)) {
+    return {
+      valid: false, score: 0,
+      reason: 'Generic error/404 page served with a success status',
+      steps: [...steps, '✗ Rejected: generic error page'], method: 'error-page-reject',
+    };
+  }
+
+  // ── Archive / binary payloads ──
+  if (archive) {
+    if (category === 'database' && archive === 'sqlite') {
+      hit(60, 'SQLite database magic bytes verified', 'magic-bytes');
+    } else if (category === 'backup' || category === 'database') {
+      hit(60, `Valid ${archive.toUpperCase()} archive header`, 'magic-bytes');
+    } else {
+      hit(45, `${archive.toUpperCase()} binary content detected`, 'magic-bytes');
+    }
+  }
+
+  // ── Git ──
+  if (category === 'git') {
+    if (pathLower.endsWith('.git/config') && /\[(core|remote)\b/i.test(body)) {
+      hit(60, 'Git config structure ([core]/[remote])', 'git-structure');
+    } else if (pathLower.endsWith('.git/head') && (/^ref:\s+refs\//im.test(body) || /^[0-9a-f]{40}$/im.test(body))) {
+      hit(60, 'Git HEAD reference verified', 'git-structure');
+    } else if (pathLower.includes('.git/logs') || pathLower.includes('.git/refs')) {
+      if (/[0-9a-f]{40}/i.test(body)) hit(55, 'Git ref/hash structure verified', 'git-structure');
+    } else if (archive === 'git-index') {
+      hit(60, 'Git index (DIRC) binary verified', 'magic-bytes');
+    } else if (/\[(core|remote)\b/i.test(body) || /gitdir:\s*\//i.test(body)) {
+      hit(50, 'Git metadata structure detected', 'git-structure');
+    }
+  }
+
+  // ── Databases ──
+  if (category === 'database') {
+    if (/\b(create\s+table|insert\s+into|drop\s+table|alter\s+table)\b/i.test(body)) {
+      hit(60, 'SQL statements present', 'sql-structure');
+    } else if (/(mysqldump|pg_dump|-- MySQL dump|-- PostgreSQL database dump|COPY\s+\w+\s+FROM\s+stdin)/i.test(body)) {
+      hit(60, 'Database dump header present', 'sql-structure');
+    } else if (category === 'database' && /(requirepass|bind|port)\s+/i.test(body) && pathLower.includes('.conf')) {
+      hit(50, 'Database service configuration verified', 'config-tokens');
+    } else if (pathLower.includes('my.cnf') && /\[(mysqld|client)\]/i.test(body)) {
+      hit(50, 'MySQL option file verified', 'config-tokens');
+    }
+  }
+
+  // ── Credentials / secrets ──
+  if (category === 'credentials') {
+    if (/-----BEGIN (?:RSA |OPENSSH |EC |DSA |PGP )?PRIVATE KEY-----/.test(body)) {
+      hit(70, 'Private key block verified', 'key-block');
+    } else if (/aws_access_key_id\s*=\s*\S+/i.test(body) && /aws_secret_access_key\s*=\s*\S+/i.test(body)) {
+      hit(70, 'AWS credential pair verified', 'aws-creds');
+    } else if (pathLower.endsWith('.htpasswd') && /^[^:\r\n]+:\$[a-z0-9]{2}\$/im.test(body)) {
+      hit(65, 'htpasswd hash entry verified', 'htpasswd');
+    } else if (/"private_key"\s*:\s*"-----BEGIN/.test(body)) {
+      hit(70, 'Service-account private key verified', 'service-account');
+    } else {
+      const assignments = body.match(/(?:^|\n)\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_.-]{1,64}\s*[:=]\s*\S+/g) || [];
+      const keywordMatches = (fileInfo.keywords || []).filter(kw => lower.includes(kw.toLowerCase()));
+      if (assignments.length >= 2) {
+        hit(45, `${assignments.length} KEY=VALUE assignments detected`, 'assignments');
+      }
+      if (keywordMatches.length >= 2) {
+        hit(20, `Keywords: ${keywordMatches.slice(0, 4).join(', ')}`, 'keywords');
+      } else if (keywordMatches.length === 1) {
+        hit(10, `Keyword: ${keywordMatches[0]}`, 'keywords');
+      }
+      if (fileInfo.minEntropy && entropy >= fileInfo.minEntropy) {
+        hit(15, `Entropy ${entropy} ≥ ${fileInfo.minEntropy}`, 'entropy');
+      }
+      if (score === 0 && !html && entropy >= 3.8 && body.length > 40) {
+        hit(30, 'High-entropy text body', 'entropy');
+      }
+    }
+  }
+
+  // ── Configuration files ──
+  if (category === 'config') {
+    const configTokens = [
+      '[core]', '[remote', '<configuration', '<system.web', 'server {', 'server_name', 'proxy_pass',
+      'location /', 'apiVersion:', 'kind:', 'services:', 'pipeline {', 'agent any', 'stages:',
+      '"dependencies"', '"scripts"', 'FROM ', 'SECRET_KEY', 'DATABASES', 'listen ', 'root ',
+    ];
+    const matched = configTokens.filter(t => lower.includes(t.toLowerCase()));
+    if (matched.length >= 2) {
+      hit(55, `Config tokens: ${matched.slice(0, 4).join(', ')}`, 'config-tokens');
+    } else if (matched.length === 1) {
+      hit(40, `Config token: ${matched[0]}`, 'config-tokens');
+    }
+    if (/"apiKey"\s*:|"authDomain"\s*:|"projectId"\s*:/.test(body)) {
+      hit(25, 'Firebase configuration keys', 'firebase');
+    }
+  }
+
+  // ── Backups (text-based .bak/.old/~) ──
+  if (category === 'backup' && !archive) {
+    if (/define\s*\(\s*['"]DB_(PASSWORD|USER|NAME)['"]/i.test(body)) {
+      hit(65, 'WordPress config backup verified (DB_PASSWORD)', 'wp-config');
+    } else if (/<\?php/i.test(body) && /(password|db_|mysql_connect|mysqli_connect)/i.test(lower)) {
+      hit(55, 'PHP source/config backup verified', 'php-source');
+    } else if (/\[(core|remote)\b/i.test(body)) {
+      hit(50, 'Git config backup verified', 'git-structure');
+    } else if (/(server\s*\{|listen\s+\d+|proxy_pass)/i.test(body)) {
+      hit(50, 'Server configuration backup verified', 'config-tokens');
+    } else if (fileInfo.keywords && fileInfo.keywords.some(kw => lower.includes(kw.toLowerCase()))) {
+      hit(40, 'Expected backup keyword present', 'keywords');
+    }
+  }
+
+  // ── Logs ──
+  if (category === 'log') {
+    const lines = body.split(/\r?\n/).filter(l => l.trim().length > 0);
+    const hasTimestamps = /\[\d{2}[-/]\w{3}[-/]\d{4}[ :]\d{2}:\d{2}:\d{2}|\[\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(body);
+    const hasLevels = /\b(ERROR|WARN(?:ING)?|INFO|DEBUG|FATAL|TRACE|CRITICAL)\b/.test(body);
+    if (lines.length >= 3 && hasTimestamps) {
+      hit(60, `Log excerpt: ${lines.length} lines with timestamps`, 'log-format');
+    } else if (lines.length >= 2 && hasLevels) {
+      hit(45, 'Log levels detected', 'log-format');
+    } else if (lines.length >= 8) {
+      hit(30, `${lines.length} structured lines`, 'line-count');
+    }
+  }
+
+  // ── Source code / tools ──
+  if (category === 'source') {
+    if (/<title>\s*phpinfo\(\)/i.test(body) || /PHP Version\s*=>/i.test(body) || /PHP Version\s*<\/|PHP Version\s+\d/i.test(body)) {
+      hit(70, 'phpinfo() output verified', 'phpinfo');
+    } else if (/"version"\s*:\s*3\s*,/.test(body) && /"sources"\s*:/.test(body)) {
+      hit(60, 'JavaScript source map verified', 'sourcemap');
+    } else if (/(bin\/|cgi-bin\/).*(printenv|php)/i.test(pathLower) && /(SERVER_SOFTWARE|GATEWAY_INTERFACE|CONTENT_TYPE=)/.test(body)) {
+      hit(60, 'CGI environment output verified', 'cgi-env');
+    } else if (/phpMyAdmin/i.test(body) && /(pma_username|login|username)/i.test(lower)) {
+      hit(55, 'phpMyAdmin login page verified', 'cms-tool');
+    } else if (/<title>\s*Adminer/i.test(body) || /adminer\.(css|js)/i.test(body)) {
+      hit(55, 'Adminer login page verified', 'cms-tool');
+    } else if (/(tomcat|manager app)/i.test(body) && /manager\/html/i.test(pathLower)) {
+      hit(55, 'Tomcat Manager verified', 'cms-tool');
+    } else if (/(function\s+\w+\s*\(|=>|require\(|export\s+(default|const|function))/.test(body) && body.length > 100) {
+      hit(45, 'Source code structure detected', 'code-structure');
+    }
+  }
+
+  // ── Leaks / APIs / actuator ──
+  if (category === 'leak' || htmlAllowed) {
+    const trimmed = body.trim();
+    let parsedJson: any = null;
+    if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+      try { parsedJson = JSON.parse(trimmed); } catch { /* not json */ }
+    }
+
+    if (/Apache Server Status/i.test(body)) {
+      hit(70, 'Apache server-status output verified', 'server-status');
+    } else if (/"swagger"\s*:\s*"?\d|"openapi"\s*:\s*"?\d|"paths"\s*:\s*\{/.test(body)) {
+      hit(65, 'OpenAPI/Swagger specification verified', 'openapi');
+    } else if (/__schema|"data"\s*:\s*\{|"errors"\s*:\s*\[/.test(body)) {
+      hit(60, 'GraphQL response verified', 'graphql');
+    } else if (/^# (HELP|TYPE)\s|process_cpu_seconds_total|go_goroutines/m.test(body)) {
+      hit(65, 'Prometheus metrics verified', 'metrics');
+    } else if (pathLower.includes('actuator') && (parsedJson || /_links|"status"\s*:/.test(body))) {
+      hit(60, 'Spring Boot Actuator JSON verified', 'actuator');
+    } else if (/phpinfo|PHP Version|Configuration File/i.test(body) && pathLower.includes('phpinfo')) {
+      hit(65, 'phpinfo() output verified', 'phpinfo');
+    } else if (parsedJson) {
+      const flat = JSON.stringify(parsedJson).toLowerCase();
+      if (/(password|secret|token|api[_-]?key|private[_-]?key)/.test(flat)) {
+        hit(60, 'JSON document containing secret fields', 'json-secrets');
+      } else if (/(user|email|username|role|account)/.test(flat)) {
+        hit(50, 'JSON document containing user records', 'json-users');
+      } else {
+        hit(30, 'Valid JSON document', 'json');
+      }
+    } else if (/_links|"status"\s*:|"metrics"\s*:/.test(body)) {
+      hit(45, 'Actuator/API JSON structure', 'json-structure');
+    }
+  }
+
+  // ── CGI ──
+  if (category === 'cgi') {
+    if (/(SERVER_SOFTWARE|GATEWAY_INTERFACE|CONTENT_TYPE=|QUERY_STRING=)/.test(body)) {
+      hit(65, 'CGI environment variables verified', 'cgi-env');
+    }
+  }
+
+  // ── Generic text fallback for config/credentials-like files ──
+  if (score === 0) {
+    const textual = !html && !archive;
+    if (textual && entropy >= 3.5 && body.length >= 40 && /[=:{}]/.test(body)) {
+      hit(35, `High-entropy structured text (entropy ${entropy})`, 'text-fallback');
+    }
+  }
+
+  steps.push(`ℹ Signature score: ${score}`);
+
+  // Require evidence. A lone weak fallback (score < 45) is not enough.
+  const valid = signatureHit && score >= 45;
+
+  return {
+    valid,
+    score: Math.min(100, score),
+    reason: valid ? (reason || 'Content validated') : 'No matching content signature — discarded as false positive',
+    steps,
+    method,
+  };
 }
 
 // Validate a sensitive file result
@@ -469,279 +794,212 @@ async function scanSensitiveFile(
   fileInfo: typeof sensitiveFilePaths[0],
   baseline?: BaselineInfo
 ): Promise<SensitiveFileResult | null> {
-  let url = `https://${domain}${fileInfo.path}`;
   const validationSteps: string[] = [];
+  const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 
   try {
-    let controller = new AbortController();
-    let timeoutId = setTimeout(() => controller.abort(), 10000);
+    // ── Step 1: request with manual redirects, trying https then http ──
+    let response: Response | null = null;
+    let protocol: 'http' | 'https' = 'https';
 
-    validationSteps.push(`Request: GET ${fileInfo.path}`);
-
-    const headersConf = {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-      'Accept': '*/*',
-    };
-
-    const response = await fetch(url, {
-      method: 'GET',
-      redirect: 'manual', // Don't follow redirects — detect them!
-      signal: controller.signal,
-      headers: headersConf,
-    }).catch(async (e: any) => {
-      clearTimeout(timeoutId);
-      if (e?.name === 'AbortError' || e?.name === 'TimeoutError') throw e;
-      url = `http://${domain}${fileInfo.path}`;
-      controller = new AbortController();
-      timeoutId = setTimeout(() => controller.abort(), 10000);
-      return fetch(url, {
-        method: 'GET',
-        redirect: 'manual',
-        signal: controller.signal,
-        headers: headersConf,
-      });
-    });
-
-    clearTimeout(timeoutId);
-
-    validationSteps.push(`Response: HTTP ${response.status}`);
-
-    // Skip 404s and server errors
-    if (response.status === 404 || response.status >= 500) {
-      try { await response.text(); } catch { }
-      return null;
-    }
-
-    // Redirect handling: redirects to login/error pages = file doesn't exist
-    if (response.status >= 300 && response.status < 400) {
-      const location = response.headers.get('location') || '';
-      try { await response.text(); } catch { }
-      const lowerLoc = location.toLowerCase();
-      // If redirecting to login, it might mean the file IS protected
-      if (lowerLoc.includes('login') || lowerLoc.includes('signin') || lowerLoc.includes('auth')) {
-        if (fileInfo.severity === 'critical' || fileInfo.severity === 'high') {
-          validationSteps.push(`✓ Redirected to auth: ${location} — protected resource`);
-          return {
-            url, path: fileInfo.path, statusCode: response.status, contentLength: 0,
-            mimeType: '', category: fileInfo.category, severity: fileInfo.severity,
-            isValid: true, validationReason: `Protected resource — redirects to auth: ${location}`,
-            validationSteps, entropy: 0,
-          };
-        }
+    for (const scheme of ['https', 'http'] as const) {
+      try {
+        response = await fetch(`${scheme}://${domain}${fileInfo.path}`, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: AbortSignal.timeout(10000),
+          headers: { 'User-Agent': UA, 'Accept': '*/*' },
+        });
+        protocol = scheme;
+        break;
+      } catch {
+        response = null;
       }
-      // Generic redirect to homepage or error = not a real file
-      validationSteps.push(`Skip: Redirected to ${location}`);
+    }
+
+    if (!response) {
+      validationSteps.push('Request failed (network error / timeout)');
       return null;
     }
 
-    const contentType = response.headers.get('content-type') || '';
-    const body = await response.text();
-    const contentLength = body.length;
+    let url = `${protocol}://${domain}${fileInfo.path}`;
+    let statusCode = response.status;
+    let redirectLocation = response.headers.get('location') || '';
+
+    validationSteps.push(`Request: GET ${fileInfo.path} → HTTP ${statusCode}`);
+
+    // Directory tools (phpmyadmin, adminer, manager) legitimately redirect to
+    // their index page. Follow at most two same-host redirects, but never to a
+    // login wall or the homepage.
+    let followCount = 0;
+    while (
+      statusCode >= 300 && statusCode < 400 &&
+      redirectLocation && fileInfo.path.endsWith('/') && followCount < 2
+    ) {
+      let next: string;
+      try {
+        next = new URL(redirectLocation, url).toString();
+      } catch {
+        break;
+      }
+      if (isAuthLocation(next)) break;
+
+      try { await response.text(); } catch { /* consume */ }
+      try {
+        const followed = await fetch(next, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: AbortSignal.timeout(10000),
+          headers: { 'User-Agent': UA, 'Accept': '*/*' },
+        });
+        response = followed;
+        statusCode = followed.status;
+        redirectLocation = followed.headers.get('location') || '';
+        url = next;
+        followCount++;
+        validationSteps.push(`Followed directory redirect → HTTP ${statusCode}`);
+      } catch {
+        break;
+      }
+    }
+
+    // Unfollowed redirects are not exposures. In particular, a redirect to the
+    // login page proves the file is protected — it does NOT mean it is exposed.
+    if (statusCode >= 300 && statusCode < 400) {
+      const location = redirectLocation || '(no location)';
+      try { await response.text(); } catch { /* consume */ }
+      if (isAuthLocation(location)) {
+        validationSteps.push(`Skip: redirects to authentication (${location}) — protected, not exposed`);
+      } else if (isHomeLocation(location)) {
+        validationSteps.push(`Skip: redirects to homepage (${location})`);
+      } else {
+        validationSteps.push(`Skip: redirect to ${location}`);
+      }
+      return null;
+    }
+
+    if (statusCode === 404 || statusCode >= 500) {
+      try { await response.text(); } catch { /* consume */ }
+      validationSteps.push(`Skip: HTTP ${statusCode}`);
+      return null;
+    }
+
+    // 401/403 = the resource exists but is protected. That is not an exposed
+    // file. Only treat it as meaningful when the baseline proves the status is
+    // path-specific (rare); even then it is not a public exposure.
+    if (statusCode === 401 || statusCode === 403) {
+      try { await response.text(); } catch { /* consume */ }
+      const baselineStatus = baseline?.statusCode;
+      if (baselineStatus === statusCode) {
+        validationSteps.push(`Skip: HTTP ${statusCode} matches baseline (generic protection, not path-specific)`);
+      } else {
+        validationSteps.push(`Skip: HTTP ${statusCode} — exists but is protected (not an exposure)`);
+      }
+      return null;
+    }
+
+    if (statusCode !== 200 && statusCode !== 206) {
+      try { await response.text(); } catch { /* consume */ }
+      validationSteps.push(`Skip: unexpected HTTP ${statusCode}`);
+      return null;
+    }
+
+    // Refuse to buffer unexpectedly large payloads (memory / timeout safety).
+    const declaredLength = parseInt(response.headers.get('content-length') || '0', 10);
+    if (declaredLength > 8_000_000) {
+      try { await response.text(); } catch { /* consume */ }
+      validationSteps.push(`Skip: payload too large (${declaredLength} bytes)`);
+      return null;
+    }
+
+    // ── Step 2: read bytes so archives/binaries are not corrupted ──
+    const buffer = await response.arrayBuffer();
+    const bytes = new Uint8Array(buffer);
+    const contentLength = bytes.length;
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+    const binary = hasBinaryBytes(bytes);
+    const archive = detectArchiveMagic(bytes);
+    const body = binary ? '' : new TextDecoder('utf-8').decode(bytes);
 
     validationSteps.push(`Content-Type: ${contentType || 'none'}`);
-    validationSteps.push(`Content-Length: ${contentLength} bytes`);
+    validationSteps.push(`Content-Length: ${contentLength} bytes${binary ? ' (binary)' : ''}`);
 
-    // Skip empty responses
     if (contentLength < 10) {
-      validationSteps.push('Skip: Empty response');
+      validationSteps.push('Skip: empty response');
       return null;
     }
-
-    // Size validation
     if (fileInfo.minSize && contentLength < fileInfo.minSize) {
-      validationSteps.push(`Skip: Below minimum size (${fileInfo.minSize})`);
+      validationSteps.push(`Skip: below minimum size (${fileInfo.minSize})`);
       return null;
     }
     if (fileInfo.maxSize && contentLength > fileInfo.maxSize) {
-      validationSteps.push(`Skip: Above maximum size (${fileInfo.maxSize})`);
+      validationSteps.push(`Skip: above maximum size (${fileInfo.maxSize})`);
       return null;
     }
 
-    let isValid = false;
-    let validationReason = '';
-    const entropy = calculateEntropy(body.slice(0, 1000));
-
-    validationSteps.push(`Entropy: ${entropy}`);
-
-    // ── BASELINE COMPARISON (soft-404 filter) ──
-    if (baseline && response.status === 200) {
+    // ── Step 3: soft-404 baseline filter ──
+    if (baseline && !binary) {
+      const baseLen = baseline.contentLength || 0;
+      const lenDiff = Math.abs(contentLength - baseLen);
+      const lenPct = baseLen > 0 ? (lenDiff / baseLen) * 100 : 100;
       const responseHash = quickHash(body.slice(0, 3000));
-      const lenDiff = Math.abs(contentLength - baseline.contentLength);
-      const lenPct = baseline.contentLength > 0 ? (lenDiff / baseline.contentLength) * 100 : 100;
+      const meaningfulBaseline = baseLen >= 50;
+      const hashMatch = meaningfulBaseline && responseHash === baseline.bodyHash;
+      const sameLengthHtml = meaningfulBaseline && lenPct < 5 && looksLikeHtml(body);
 
-      // If the response body hash matches the baseline (known-404 page), it's a soft-404
-      if (responseHash === baseline.bodyHash) {
-        validationSteps.push('Skip: Body matches baseline (soft-404)');
+      if (hashMatch) {
+        validationSteps.push('Skip: body matches baseline soft-404 page');
+        return null;
+      }
+      if (sameLengthHtml) {
+        validationSteps.push(`Skip: length ≈ baseline soft-404 (${lenPct.toFixed(1)}% diff) and body is HTML`);
         return null;
       }
 
-      // If content length is within 5% of baseline and it's an HTML page, it's likely a soft-404
-      if (lenPct < 5 && (contentType.includes('text/html') || body.includes('<html'))) {
-        validationSteps.push(`Skip: Content length ~same as baseline (${lenPct.toFixed(1)}% diff) — likely soft-404`);
-        return null;
-      }
-
-      validationSteps.push(`Baseline diff: ${lenPct.toFixed(1)}% | Hash match: no`);
+      validationSteps.push(`Baseline diff: ${lenPct.toFixed(1)}% (${lenDiff}b)`);
     }
 
-    // Check for HTML error pages disguised as 200
-    const lowerBody = body.toLowerCase();
-    const isHtmlPage = lowerBody.includes('<!doctype html') || lowerBody.includes('<html');
-    const hasErrorIndicators = lowerBody.includes('404') ||
-      lowerBody.includes('not found') ||
-      lowerBody.includes('page not found') ||
-      lowerBody.includes('access denied') ||
-      lowerBody.includes('forbidden');
-
-    // Exception: phpinfo and server-status produce HTML
-    const allowsHtml = fileInfo.path.includes('phpinfo') ||
-      fileInfo.path.includes('server-status') ||
-      fileInfo.path.includes('actuator') ||
-      fileInfo.path.includes('graphi') ||
-      fileInfo.path.includes('swagger') ||
-      fileInfo.path.includes('elmah') ||
-      fileInfo.path.includes('debug');
-
-    if (isHtmlPage && hasErrorIndicators && !allowsHtml) {
-      validationSteps.push('Skip: HTML error page disguised as 200');
+    // If the whole site redirects unknown paths to a login page, a login-looking
+    // page here is not a leaked file.
+    if (baseline?.catchAllAuthRedirect && looksLikeHtml(body) &&
+      /(type=["']?password|name=["']?password|sign in|log in|login)/i.test(body)) {
+      validationSteps.push('Skip: body is the site-wide catch-all login page');
       return null;
     }
 
-    // For non-binary files that return HTML when they shouldn't, filter them out
-    // E.g. /.env returning an HTML homepage is a false positive
-    if (isHtmlPage && !allowsHtml) {
-      const expectsNonHtml = ['credentials', 'database', 'git', 'backup'].includes(fileInfo.category);
-      if (expectsNonHtml && !contentType.includes('text/plain') && !contentType.includes('application/')) {
-        validationSteps.push('Skip: HTML response for non-HTML file type — likely custom error page');
-        return null;
-      }
-    }
+    const entropy = calculateEntropy(body.slice(0, 2000));
+    validationSteps.push(`Entropy: ${entropy}${archive ? ` | archive: ${archive}` : ''}`);
 
-    // MIME type validation
     if (fileInfo.expectedMime && fileInfo.expectedMime.length > 0) {
-      const mimeMatches = fileInfo.expectedMime.some(mime => contentType.toLowerCase().includes(mime.toLowerCase()));
-      if (!mimeMatches) {
-        validationSteps.push(`Warning: MIME mismatch (expected: ${fileInfo.expectedMime.join(', ')})`);
-        // Don't reject yet, continue with other checks
-      } else {
-        isValid = true;
-        validationReason = 'Valid MIME type';
-        validationSteps.push('✓ MIME type matches');
-      }
+      const mimeMatches = fileInfo.expectedMime.some(mime => contentType.includes(mime.toLowerCase()));
+      validationSteps.push(mimeMatches
+        ? '✓ MIME type matches expectation'
+        : `ℹ MIME differs (expected ${fileInfo.expectedMime.join(', ')})`);
     }
 
-    // Entropy validation for credential files
-    if (fileInfo.minEntropy && fileInfo.minEntropy > 0) {
-      if (entropy >= fileInfo.minEntropy) {
-        isValid = true;
-        validationReason = `High entropy (${entropy}) - likely contains secrets`;
-        validationSteps.push(`✓ Entropy threshold met (>= ${fileInfo.minEntropy})`);
-      } else if (entropy < 2.0) {
-        validationSteps.push(`Warning: Low entropy (${entropy}) - may not contain real credentials`);
-      }
+    // ── Step 4: category-specific content proof ──
+    const verdict = validateContent(fileInfo, body, bytes, archive, contentType, entropy);
+    validationSteps.push(...verdict.steps);
+
+    if (!verdict.valid) {
+      validationSteps.push(`Skip: ${verdict.reason}`);
+      return null;
     }
 
-    // Keyword validation
-    if (fileInfo.keywords && fileInfo.keywords.length > 0) {
-      const matchedKeywords = fileInfo.keywords.filter(kw =>
-        lowerBody.includes(kw.toLowerCase())
-      );
-      if (matchedKeywords.length >= 2) {
-        isValid = true;
-        validationReason = `Contains expected keywords: ${matchedKeywords.join(', ')}`;
-        validationSteps.push(`✓ Multiple keywords matched: ${matchedKeywords.join(', ')}`);
-      } else if (matchedKeywords.length === 1) {
-        isValid = true;
-        validationReason = `Contains keyword: ${matchedKeywords[0]}`;
-        validationSteps.push(`✓ Keyword matched: ${matchedKeywords[0]}`);
-      }
-    }
-
-    // Git config specific validation
-    if (fileInfo.path.includes('.git/config')) {
-      if (body.includes('[remote') || body.includes('[core]')) {
-        isValid = true;
-        validationReason = 'Valid Git config structure detected';
-        validationSteps.push('✓ Git config structure validated');
-      }
-    }
-
-    // SQL file validation
-    if (fileInfo.category === 'database') {
-      const sqlIndicators = ['CREATE TABLE', 'INSERT INTO', 'DROP TABLE', 'mysqldump', 'pg_dump', 'COPY '];
-      const foundIndicators = sqlIndicators.filter(ind => body.toUpperCase().includes(ind));
-      if (foundIndicators.length > 0) {
-        isValid = true;
-        validationReason = 'Valid SQL structure detected';
-        validationSteps.push(`✓ SQL indicators found: ${foundIndicators.join(', ')}`);
-      }
-    }
-
-    // Actuator validation
-    if (fileInfo.path.includes('actuator')) {
-      if (body.includes('"status"') || body.includes('"beans"') || body.includes('"mappings"') || body.includes('_links')) {
-        isValid = true;
-        validationReason = 'Spring Boot Actuator endpoint exposed';
-        validationSteps.push('✓ Actuator JSON structure detected');
-      }
-    }
-
-    // Default validation for 200 with non-HTML content (real files)
-    if (!isValid && response.status === 200 && contentLength > 50) {
-      if (!isHtmlPage) {
-        // Non-HTML 200 response is a strong signal for config/credential files
-        isValid = true;
-        validationReason = 'HTTP 200 with non-HTML content';
-        validationSteps.push('✓ HTTP 200 with non-HTML content — real file detected');
-      } else if (fileInfo.severity === 'critical' || fileInfo.severity === 'high') {
-        // HTML response for critical file — suspicious, needs manual review
-        validationReason = 'Requires manual verification';
-        validationSteps.push('⚠ High severity HTML response — needs manual review');
-        isValid = false;
-      } else {
-        isValid = true;
-        validationReason = 'HTTP 200 with content';
-        validationSteps.push('✓ HTTP 200 with content');
-      }
-    }
-
-    // 403 indicates protected file exists
-    if (response.status === 403) {
-      isValid = true;
-      validationReason = 'Protected file exists (403 Forbidden)';
-      validationSteps.push('✓ HTTP 403 - file exists but protected');
-    }
-
-    // 401 indicates resource requires authentication  
-    if (response.status === 401) {
-      isValid = true;
-      validationReason = 'Resource requires authentication (401 Unauthorized)';
-      validationSteps.push('✓ HTTP 401 - resource exists, auth required');
-    }
-
-    if (!isValid) return null;
-
-    // Create deep intelligent preview extraction
+    // ── Step 5: build a redacted preview / optional full content ──
     let preview = '';
     let extractedFullContent: string | undefined = undefined;
-    if (isValid && body.length > 0 && fileInfo.category !== 'backup') {
 
-      // SQL Database Structure Parsing
+    if (body.length > 0 && fileInfo.category !== 'backup') {
       if (fileInfo.category === 'database') {
         const tables = (body.match(/CREATE TABLE `?([a-zA-Z0-9_]+)`?/gi) || []).slice(0, 5).join(' | ');
         const inserts = (body.match(/INSERT INTO `?([a-zA-Z0-9_]+)`?/gi) || []).slice(0, 3).join(' | ');
-        preview = `[DB STRUCTURE LEAK]\nTables: ${tables}\nData: ${inserts}\n--- excerpt ---\n${body.slice(0, 150)}`;
-      }
-
-      // Raw Source Code Variable Extraction
-      else if (fileInfo.category === 'source' || fileInfo.category === 'config' || fileInfo.category === 'credentials') {
+        preview = `[DB STRUCTURE]\nTables: ${tables || 'n/a'}\nData: ${inserts || 'n/a'}\n--- excerpt ---\n${body.slice(0, 150)}`;
+      } else if (fileInfo.category === 'source' || fileInfo.category === 'config' || fileInfo.category === 'credentials') {
         const vars = (body.match(/(?:define|const|let|var|\$)[a-zA-Z0-9_]+[^;]*=[^;]*/gi) || []).slice(0, 4);
         const redactedVars = vars.map(v => v.replace(/['"][^'"]+['"]/g, '"***REDACTED***"')).join('\n');
         preview = redactedVars ? `[SOURCE SECRETS]\n${redactedVars}\n...` : body.slice(0, 200);
-      }
-
-      // Fallback standard redaction
-      else {
+      } else {
         preview = body.slice(0, 200)
           .replace(/password\s*[:=]\s*['"]?[^'"\s\n]+['"]?/gi, 'password=***REDACTED***')
           .replace(/secret\s*[:=]\s*['"]?[^'"\s\n]+['"]?/gi, 'secret=***REDACTED***')
@@ -750,27 +1008,34 @@ async function scanSensitiveFile(
           .replace(/api_?key\s*[:=]\s*['"]?[^'"\s\n]+['"]?/gi, 'api_key=***REDACTED***')
           .replace(/aws_\w+\s*[:=]\s*['"]?[^'"\s\n]+['"]?/gi, 'aws_***=***REDACTED***');
       }
-      // Full Content Auto-Download Extraction for Critical/High Files (Limit 50KB)
-      if ((fileInfo.severity === 'critical' || fileInfo.severity === 'high') && contentLength < 50000 && !fileInfo.path.endsWith('.zip') && !fileInfo.path.endsWith('.gz')) {
-         extractedFullContent = body;
-         validationSteps.push('✓ Downloaded full content (Auto-Download ready)');
+
+      if ((fileInfo.severity === 'critical' || fileInfo.severity === 'high') &&
+        contentLength < 50000 && !archive &&
+        !fileInfo.path.endsWith('.zip') && !fileInfo.path.endsWith('.gz') && !fileInfo.path.endsWith('.rar') && !fileInfo.path.endsWith('.7z')) {
+        extractedFullContent = body;
+        validationSteps.push('✓ Full content captured for manual review');
       }
     }
+
+    validationSteps.push(`✓ ACCEPTED — ${verdict.reason} (confidence ${verdict.score})`);
 
     return {
       url,
       path: fileInfo.path,
-      statusCode: response.status,
+      statusCode,
       contentLength,
       mimeType: contentType,
       category: fileInfo.category,
       severity: fileInfo.severity,
-      isValid,
-      validationReason,
+      isValid: true,
+      validationReason: verdict.reason,
       validationSteps,
       entropy,
       preview,
       fullContent: extractedFullContent,
+      confidenceScore: verdict.score,
+      validationMethod: verdict.method,
+      finalUrl: url,
     };
 
   } catch (error) {
@@ -812,40 +1077,67 @@ export const handler = async (req: Request): Promise<Response> => {
 
           let baseline: BaselineInfo | undefined;
           try {
-            const randomPath = `/this-file-does-not-exist-${Date.now()}.txt`;
-            let baseUrl = `https://${domain}${randomPath}`;
-            const baseCtrl = new AbortController();
-            const baseTimeout = setTimeout(() => baseCtrl.abort(), 10000);
-            const baseResp = await fetch(baseUrl, {
-              method: 'GET',
-              redirect: 'follow',
-              signal: baseCtrl.signal,
-              headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
-            }).catch(async (e: any) => {
-              clearTimeout(baseTimeout);
-              if (e?.name === 'AbortError' || e?.name === 'TimeoutError') throw e;
-              baseUrl = `http://${domain}${randomPath}`;
-              return fetch(baseUrl, {
-                method: 'GET',
-                redirect: 'follow',
-                signal: AbortSignal.timeout(10000),
-                headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
-              });
-            });
-            clearTimeout(baseTimeout);
-            const baseBody = await baseResp.text();
-            const titleMatch = baseBody.match(/<title[^>]*>(.*?)<\/title>/i);
-            baseline = {
-              bodyHash: quickHash(baseBody.slice(0, 3000)),
-              contentLength: baseBody.length,
-              title: titleMatch?.[1]?.trim() || '',
-              statusCode: baseResp.status,
-            };
-            console.log(`[AuthHunt] Sensitive scan baseline: status=${baseline.statusCode} len=${baseline.contentLength} hash=${baseline.bodyHash}`);
-            send('progress', { phase: 'baseline_done', message: `Baseline: HTTP ${baseline.statusCode}, ${baseline.contentLength} bytes` });
+            // Probe several random paths with MANUAL redirects so the first-hop
+            // status is preserved. This is what lets us distinguish a real 404
+            // from a catch-all redirect to login or an SPA fallback.
+            const probes: Array<{ status: number; body: string; location: string | null }> = [];
+            const randomPaths = [
+              `/authunt-missing-${Date.now()}.txt`,
+              `/.authunt-missing-${Math.random().toString(36).slice(2)}`,
+              `/authunt-missing-${Math.random().toString(36).slice(2)}/probe.json`,
+            ];
+            const baselineUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+
+            for (const rp of randomPaths) {
+              for (const scheme of ['https', 'http'] as const) {
+                try {
+                  const resp = await fetch(`${scheme}://${domain}${rp}`, {
+                    method: 'GET',
+                    redirect: 'manual',
+                    signal: AbortSignal.timeout(10000),
+                    headers: { 'User-Agent': baselineUa, 'Cache-Control': 'no-cache' },
+                  });
+                  const location = resp.headers.get('location');
+                  let body = '';
+                  if (resp.status >= 300 && resp.status < 400) {
+                    try { await resp.text(); } catch { /* consume */ }
+                  } else {
+                    try { body = await resp.text(); } catch { body = ''; }
+                  }
+                  probes.push({ status: resp.status, body, location });
+                  break;
+                } catch {
+                  continue;
+                }
+              }
+            }
+
+            if (probes.length > 0) {
+              const nonRedirect = probes.find(p => p.status < 300 || p.status >= 400);
+              const chosen = nonRedirect || probes[0];
+              const titleMatch = chosen.body.match(/<title[^>]*>(.*?)<\/title>/i);
+              const isCatchAllRedirect = probes.every(p => p.status >= 300 && p.status < 400);
+              const catchAllAuthRedirect = isCatchAllRedirect &&
+                probes.every(p => isAuthLocation(p.location || ''));
+
+              baseline = {
+                bodyHash: quickHash(chosen.body.slice(0, 3000)),
+                contentLength: chosen.body.length,
+                title: titleMatch?.[1]?.trim() || '',
+                statusCode: chosen.status,
+                finalStatusCode: chosen.status,
+                isSoft404: chosen.status === 200,
+                isCatchAllRedirect,
+                catchAllAuthRedirect,
+                redirectLocation: chosen.location,
+                body: chosen.body.slice(0, 3000),
+              };
+              console.log(`[AuthHunt] Sensitive scan baseline: first=${baseline.statusCode} len=${baseline.contentLength} soft404=${baseline.isSoft404} catchAllAuth=${baseline.catchAllAuthRedirect}`);
+              send('progress', { phase: 'baseline_done', message: `Baseline: HTTP ${baseline.statusCode}, ${baseline.contentLength} bytes${catchAllAuthRedirect ? ' (catch-all auth)' : ''}` });
+            }
           } catch (e) {
             console.log(`[AuthHunt] Baseline failed for sensitive scan, continuing without`);
-            send('progress', { phase: 'baseline_done', message: 'Baseline skipped — scanning with reduced accuracy' });
+            send('progress', { phase: 'baseline_done', message: 'Baseline skipped — using content-signature validation only' });
           }
 
           // ── STEP 2: Build path list ──
@@ -926,8 +1218,16 @@ export const handler = async (req: Request): Promise<Response> => {
           const results: SensitiveFileResult[] = [];
           const batchSize = 20; // Reduced from 60 for reliability
           let scannedCount = 0;
+          // Hard wall-clock budget so the SSE stream always reaches `complete`
+          // before the serverless function is killed.
+          const scanDeadline = Date.now() + 38000;
 
           for (let i = 0; i < pathsToScan.length; i += batchSize) {
+            if (Date.now() > scanDeadline) {
+              console.warn(`[AuthHunt] Sensitive scan time budget reached after ${scannedCount}/${pathsToScan.length} paths`);
+              send('progress', { phase: 'scanning', tested: scannedCount, total: pathsToScan.length, found: results.length, message: `Time budget reached — scanned ${scannedCount}/${pathsToScan.length}` });
+              break;
+            }
             const batch = pathsToScan.slice(i, i + batchSize);
             const batchResults = await Promise.all(
               batch.map(fileInfo => scanSensitiveFile(domain, fileInfo, baseline))
@@ -970,19 +1270,33 @@ export const handler = async (req: Request): Promise<Response> => {
             });
           }
 
-          // Sort by severity
-          const severityOrder: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
-          results.sort((a, b) => (severityOrder[a.severity] || 3) - (severityOrder[b.severity] || 3));
+          // De-duplicate by path, keeping the highest-confidence finding.
+          const byPath = new Map<string, SensitiveFileResult>();
+          for (const result of results) {
+            const key = result.path.replace(/\/+$/, '').toLowerCase() || '/';
+            const existing = byPath.get(key);
+            if (!existing || (result.confidenceScore || 0) > (existing.confidenceScore || 0)) {
+              byPath.set(key, result);
+            }
+          }
+          const deduped = [...byPath.values()];
 
-          console.log(`[AuthHunt] Found ${results.length} sensitive files`);
+          // Sort by severity, then confidence.
+          const severityOrder: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
+          deduped.sort((a, b) =>
+            (severityOrder[a.severity] || 3) - (severityOrder[b.severity] || 3) ||
+            (b.confidenceScore || 0) - (a.confidenceScore || 0)
+          );
+
+          console.log(`[AuthHunt] Found ${deduped.length} sensitive files (${results.length} raw)`);
 
           // Send final complete event with all results
           send('complete', {
-            results,
+            results: deduped,
             scannedCount: pathsToScan.length,
-            foundCount: results.length,
-            criticalCount: results.filter(r => r.severity === 'critical').length,
-            highCount: results.filter(r => r.severity === 'high').length,
+            foundCount: deduped.length,
+            criticalCount: deduped.filter(r => r.severity === 'critical').length,
+            highCount: deduped.filter(r => r.severity === 'high').length,
           });
 
         } catch (error) {

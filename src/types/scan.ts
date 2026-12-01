@@ -35,6 +35,14 @@ export interface BaselineFingerprint {
   isCustom404: boolean;
   bodySignature?: string;
   commonPatterns?: string[];
+  // v5 soft-404 / catch-all metadata
+  firstStatusCode?: number;
+  finalStatusCode?: number;
+  isSoft404?: boolean;
+  redirectLocation?: string | null;
+  isCatchAllRedirect?: boolean;
+  catchAllAuthRedirect?: boolean;
+  notFoundTokens?: string[];
 }
 
 // Redirect hop in chain resolution
@@ -59,6 +67,10 @@ export interface SensitiveFileResult {
   validationSteps?: string[];
   entropy?: number;
   preview?: string;
+  fullContent?: string;
+  confidenceScore?: number;
+  validationMethod?: string;
+  finalUrl?: string;
 }
 
 // Deep Intelligence result
@@ -136,6 +148,9 @@ export interface ScanAnalysis {
   baselineInfo?: string;
   validatedPaths?: number;
   falsePositivesFiltered?: number;
+  attackSurfaceScore?: number;
+  vulnerabilityChains?: string[];
+  zeroDay?: string[];
 }
 
 export interface WordlistGeneration {

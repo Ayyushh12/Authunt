@@ -13,7 +13,8 @@ interface ReportExportProps {
 
 export function ReportExport({ state }: ReportExportProps) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const canExport = state.status === 'complete' && state.foundPaths.length > 0;
+  const canExport = state.status === 'complete' &&
+    (state.foundPaths.length > 0 || (state.sensitiveFiles?.length || 0) > 0);
 
   useGSAP(() => {
     gsap.from(containerRef.current, {

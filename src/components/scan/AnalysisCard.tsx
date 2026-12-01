@@ -83,8 +83,14 @@ export function AnalysisCard({ analysis, isLoading, onExportPDF }: AnalysisCardP
     );
   }
 
-  const risk = riskConfig[analysis.riskLevel];
+  // AI output is validated server-side, but cached/history data can still be
+  // malformed — never let an unexpected shape crash the results UI.
+  const safeRisk = (analysis.riskLevel in riskConfig) ? analysis.riskLevel : 'LOW';
+  const risk = riskConfig[safeRisk];
   const RiskIcon = risk.icon;
+  const recommendations = Array.isArray(analysis.securityRecommendations)
+    ? analysis.securityRecommendations.filter((r): r is string => typeof r === 'string')
+    : [];
 
   return (
     <motion.div 
@@ -212,7 +218,7 @@ export function AnalysisCard({ analysis, isLoading, onExportPDF }: AnalysisCardP
       )}
 
       {/* Recommendations (Collapsible) */}
-      {analysis.securityRecommendations && analysis.securityRecommendations.length > 0 && (
+      {recommendations.length > 0 && (
         <div className="border-t border-border/20 pt-2">
           <button
             onClick={() => setShowRecommendations(!showRecommendations)}
@@ -220,14 +226,14 @@ export function AnalysisCard({ analysis, isLoading, onExportPDF }: AnalysisCardP
           >
             <span className="flex items-center gap-1.5">
               <Check className="w-3 h-3" />
-              Recommendations ({analysis.securityRecommendations.length})
+              Recommendations ({recommendations.length})
             </span>
             {showRecommendations ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
           </button>
 
           {showRecommendations && (
             <ul className="mt-2 space-y-1.5">
-              {analysis.securityRecommendations.map((rec, idx) => (
+              {recommendations.map((rec, idx) => (
                 <li key={idx} className="flex items-start gap-2 text-[10px] text-muted-foreground">
                   <span className="text-primary mt-0.5 shrink-0">•</span>
                   <span className="leading-relaxed">{rec}</span>

@@ -6,13 +6,159 @@ const corsHeaders = {
   'Access-Control-Allow-Headers': 'authorization, content-type',
 };
 
+function clampInt(value: unknown, min: number, max: number, fallback: number): number {
+  const n = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function asStringArray(value: unknown, max: number): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((v): v is string => typeof v === 'string')
+    .map(v => v.trim())
+    .filter(Boolean)
+    .slice(0, max);
+}
+
+function sameUrl(a: string, b: string): boolean {
+  try {
+    const ua = new URL(a);
+    const ub = new URL(b);
+    return ua.host === ub.host && ua.pathname.replace(/\/+$/, '') === ub.pathname.replace(/\/+$/, '');
+  } catch {
+    return a.replace(/\/+$/, '') === b.replace(/\/+$/, '');
+  }
+}
+
+/**
+ * The LLM is advisory. This function enforces deterministic guardrails so the
+ * final report can never claim HIGH/CRITICAL risk without concrete evidence,
+ * cannot invent admin URLs that were not validated, and always returns a
+ * well-formed object for the UI.
+ */
+function sanitizeAnalysis(raw: any, ctx: {
+  validatedPaths: any[];
+  criticalFiles: any[];
+  highFiles: any[];
+  sensitiveFiles: any[];
+  results: any[];
+  falsePositiveCount: number;
+  techFingerprint: any;
+}) {
+  const RISK_ORDER = ['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'];
+  const hasValidated = ctx.validatedPaths.length > 0;
+  const hasCritical = ctx.criticalFiles.length > 0;
+  const hasHigh = ctx.highFiles.length > 0;
+  const hasSensitive = ctx.sensitiveFiles.length > 0;
+
+  let riskLevel = RISK_ORDER.includes(String(raw?.riskLevel || '').toUpperCase())
+    ? String(raw.riskLevel).toUpperCase()
+    : 'LOW';
+
+  // Deterministic risk floor/ceiling based on evidence, not model opinion.
+  if (!hasValidated && !hasCritical && !hasHigh) {
+    riskLevel = 'LOW';
+  } else if (!hasValidated && !hasCritical) {
+    riskLevel = 'MEDIUM';
+  }
+  if (riskLevel === 'CRITICAL' && !hasCritical) riskLevel = hasValidated ? 'HIGH' : hasHigh ? 'MEDIUM' : 'LOW';
+
+  const maxConfidence = hasCritical ? 100 : hasValidated ? 90 : hasHigh ? 60 : 30;
+  let confidenceScore = clampInt(raw?.confidenceScore, 0, 100, hasValidated ? 60 : hasCritical ? 80 : 20);
+  confidenceScore = Math.min(confidenceScore, maxConfidence);
+
+  // Keep risk and confidence coherent.
+  if (riskLevel === 'CRITICAL' && confidenceScore < 70) riskLevel = 'HIGH';
+  if (riskLevel === 'HIGH' && confidenceScore < 50) riskLevel = 'MEDIUM';
+  if (riskLevel === 'MEDIUM' && confidenceScore < 25) riskLevel = 'LOW';
+
+  const rankedValidated = [...ctx.validatedPaths].sort(
+    (a, b) => (b.confidenceScore || 0) - (a.confidenceScore || 0)
+  );
+
+  // Never trust a model-invented URL. It must match a validated finding.
+  let mostLikelyAdminUrl: string | null = null;
+  const requestedUrl = typeof raw?.mostLikelyAdminUrl === 'string' ? raw.mostLikelyAdminUrl.trim() : '';
+  if (requestedUrl && /^https?:\/\//i.test(requestedUrl)) {
+    const match = rankedValidated.find(r =>
+      (typeof r.url === 'string' && sameUrl(r.url, requestedUrl)) ||
+      (typeof r.path === 'string' && requestedUrl.endsWith(r.path))
+    );
+    if (match) mostLikelyAdminUrl = match.url || requestedUrl;
+  }
+  if (!mostLikelyAdminUrl && rankedValidated.length > 0) {
+    const top = rankedValidated[0];
+    mostLikelyAdminUrl = top.url || null;
+    if (!mostLikelyAdminUrl) riskLevel = riskLevel === 'CRITICAL' && !hasCritical ? 'HIGH' : riskLevel;
+  }
+
+  const fallbackRecommendations = hasCritical
+    ? [
+      'URGENT: Remove publicly accessible credential, database, or backup files',
+      'Rotate any secrets that may have been exposed',
+      'Block dotfiles and backup extensions at the reverse proxy',
+    ]
+    : hasValidated
+      ? [
+        'Review access controls on all discovered endpoints',
+        'Enforce MFA and rate limiting on authentication surfaces',
+        'Remove technology/version banners that aid reconnaissance',
+      ]
+      : hasHigh
+        ? [
+          'Restrict access to exposed configuration/version-control files',
+          'Review file-system and web-server permissions',
+          'Schedule periodic exposure audits',
+        ]
+        : [
+          'Maintain current security controls',
+          'Continue periodic monitoring',
+        ];
+
+  const recommendations = asStringArray(raw?.securityRecommendations, 8);
+  const explanation = typeof raw?.technicalExplanation === 'string' && raw.technicalExplanation.trim()
+    ? raw.technicalExplanation.trim().slice(0, 4000)
+    : (hasValidated
+      ? `Validated ${ctx.validatedPaths.length} admin/auth endpoint(s) after filtering false positives.` +
+      (hasSensitive ? ` Additionally found ${ctx.sensitiveFiles.length} exposed file(s).` : '')
+      : hasSensitive
+        ? `No admin interfaces were validated. ${ctx.sensitiveFiles.length} exposed file(s) were confirmed, including ${ctx.criticalFiles.length} critical.`
+        : `No admin interfaces or exposed files were confirmed. ${ctx.falsePositiveCount} false positive(s) filtered.`);
+
+  const summary = typeof raw?.summary === 'string' && raw.summary.trim()
+    ? raw.summary.trim().slice(0, 800)
+    : (hasValidated
+      ? `${ctx.validatedPaths.length} validated admin-related endpoint(s) found.`
+      : hasSensitive
+        ? `${ctx.sensitiveFiles.length} exposed file(s) found (${ctx.criticalFiles.length} critical).`
+        : 'No confirmed admin interfaces or exposed files detected.');
+
+  return {
+    riskLevel,
+    confidenceScore,
+    attackSurfaceScore: clampInt(raw?.attackSurfaceScore, 0, 100, confidenceScore),
+    mostLikelyAdminUrl,
+    cmsDetected: typeof raw?.cmsDetected === 'string' && raw.cmsDetected.trim()
+      ? raw.cmsDetected.trim()
+      : (ctx.techFingerprint?.cms || null),
+    vulnerabilityChains: asStringArray(raw?.vulnerabilityChains, 6),
+    zeroDay: asStringArray(raw?.zeroDay, 6),
+    securityRecommendations: recommendations.length > 0 ? recommendations : fallbackRecommendations,
+    technicalExplanation: explanation,
+    summary,
+    validatedPaths: ctx.validatedPaths.length,
+    falsePositivesFiltered: ctx.falsePositiveCount,
+  };
+}
+
 export const handler = async (req: Request): Promise<Response> => {
   if (req.method === 'OPTIONS') {
     return new Response(null, { headers: corsHeaders });
   }
 
   try {
-    const { domain, results, wordlist, baseline, techFingerprint, sensitiveFiles, deepIntel, apiKeys } = await req.json();
+    const { domain, results, wordlist, baseline, techFingerprint, sensitiveFiles, deepIntel, apiKeys, scanStats } = await req.json();
 
     if (!domain) {
       return new Response(
@@ -27,9 +173,15 @@ export const handler = async (req: Request): Promise<Response> => {
 
     // Filter to only validated admin paths
     const validatedPaths = results.filter((r: any) => r.isValidAdmin === true);
-    const highConfidence = validatedPaths.filter((r: any) => r.confidenceScore >= 70);
-    const mediumConfidence = validatedPaths.filter((r: any) => r.confidenceScore >= 40 && r.confidenceScore < 70);
+    // Align AI-facing tiers with the UI: >=80 verified, >=50 probable.
+    const highConfidence = validatedPaths.filter((r: any) => r.confidenceScore >= 80);
+    const mediumConfidence = validatedPaths.filter((r: any) => r.confidenceScore >= 50 && r.confidenceScore < 80);
     const falsePositives = results.filter((r: any) => r.matchesBaseline === true);
+    // The frontend tracks how many responses actually got filtered during the
+    // scan; `results` only contains survivors, so prefer the real statistic.
+    const falsePositiveCount = Number.isFinite(Number(scanStats?.filtered))
+      ? Math.max(0, Math.round(Number(scanStats.filtered)))
+      : falsePositives.length;
 
     const criticalFiles = (sensitiveFiles || []).filter((f: any) => f.severity === 'critical');
     const highFiles = (sensitiveFiles || []).filter((f: any) => f.severity === 'high');
@@ -101,11 +253,11 @@ ${sensitiveSection}
 ${intelSection}
 
 STATISTICS:
-- Total scanned: ${results.length}
+- Total paths scanned: ${Number.isFinite(Number(scanStats?.scanned)) ? scanStats.scanned : results.length}
 - Validated admin endpoints: ${validatedPaths.length}
-- High confidence (70%+): ${highConfidence.length}
-- Medium confidence (40-69%): ${mediumConfidence.length}
-- False positives filtered: ${falsePositives.length}
+- High confidence (80%+): ${highConfidence.length}
+- Medium confidence (50-79%): ${mediumConfidence.length}
+- False positives filtered: ${falsePositiveCount}
 - Sensitive files: ${(sensitiveFiles || []).length} (${criticalFiles.length} critical)
 
 DEEP ANALYSIS REQUIREMENTS:
@@ -119,6 +271,11 @@ DEEP ANALYSIS REQUIREMENTS:
 
 3. WEB SEARCH & DEEP RESEARCH (if available):
    - Analyze the detected Technology Stack and identify any known CVEs or common misconfigurations associated with them.
+
+4. STRICT GROUNDING RULES (outputs are validated in code):
+   - "mostLikelyAdminUrl" MUST be exactly one of the validated finding URLs above, or null. Never invent a URL.
+   - If there are 0 validated admin endpoints, do not describe any endpoint as confirmed.
+   - Distinguish "confirmed/exposed" from "exists but protected" (403/401).
 
 You MUST think step-by-step before answering. Wrap your reasoning in a <thought> XML block, analyzing the true risk level, discarding false positives (like 403s on common dirs), and determining the final score. After the </thought> block, respond with ONLY valid JSON matching this schema:
 
@@ -134,7 +291,7 @@ You MUST think step-by-step before answering. Wrap your reasoning in a <thought>
   "technicalExplanation": "detailed technical analysis with evidence citations",
   "summary": "executive summary",
   "validatedPaths": ${validatedPaths.length},
-  "falsePositivesFiltered": ${falsePositives.length}
+  "falsePositivesFiltered": ${falsePositiveCount}
 }`;
 
     // Call AI with automatic provider cascade
@@ -230,8 +387,19 @@ You MUST think step-by-step before answering. Wrap your reasoning in a <thought>
       };
     }
 
+    // Advisory AI output is always passed through deterministic guardrails.
+    const sanitized = sanitizeAnalysis(analysis, {
+      validatedPaths,
+      criticalFiles,
+      highFiles,
+      sensitiveFiles: sensitiveFiles || [],
+      results,
+      falsePositiveCount: falsePositiveCount,
+      techFingerprint,
+    });
+
     return new Response(
-      JSON.stringify(analysis),
+      JSON.stringify(sanitized),
       { headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
     );
 

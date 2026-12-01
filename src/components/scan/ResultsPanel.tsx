@@ -249,6 +249,17 @@ export function ResultsPanel({ results, sensitiveFiles = [], scanMode = 'both' }
                 {sourceDisplay.label}
               </span>
 
+              {/* Exact transport + HTTP status (first hop → final if redirected) */}
+              <span
+                className="px-1 py-0.5 rounded bg-muted/20 text-muted-foreground text-[9px] font-mono"
+                title={result.redirectChain && result.redirectChain.length > 1 ? 'Initial status → final status' : 'HTTP status'}
+              >
+                {(result.protocol || 'https').toUpperCase()} · {result.statusCode}
+                {typeof result.finalStatusCode === 'number' && result.finalStatusCode !== result.statusCode
+                  ? `→${result.finalStatusCode}`
+                  : ''}
+              </span>
+
               {result.hasPasswordField && (
                 <span title="Password field detected">
                   <KeyRound className="w-3 h-3 text-primary" />
@@ -438,10 +449,16 @@ export function ResultsPanel({ results, sensitiveFiles = [], scanMode = 'both' }
 
         {isExpanded && (
           <div className="mt-2 pt-2 border-t border-border/30 space-y-1">
-            <div className="flex items-center gap-3 text-[10px] text-muted-foreground">
+            <div className="flex items-center gap-3 text-[10px] text-muted-foreground flex-wrap">
               <span>HTTP {file.statusCode}</span>
-              <span>{file.mimeType}</span>
+              <span>{file.mimeType || 'unknown type'}</span>
               {file.entropy !== undefined && <span>Entropy: {file.entropy}</span>}
+              {file.confidenceScore !== undefined && (
+                <span className="text-success">Verified {file.confidenceScore}%</span>
+              )}
+              {file.validationMethod && (
+                <span className="font-mono text-violet-400">{file.validationMethod}</span>
+              )}
             </div>
 
             {file.validationSteps && file.validationSteps.length > 0 && (
