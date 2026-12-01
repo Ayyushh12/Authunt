@@ -8,6 +8,7 @@ login intruder. Nothing here is imported by the app at runtime.
 | Item | Value |
 | --- | --- |
 | Baseline commit | `a6d7539` — *Baseline: AuthHunt v4.1 - before 403 bypasser & login intruder improvements* |
+| Improvement commit | `3dcd0ac` — *feat(security): rebuild 403 bypasser and login intruder* |
 | Git tag | `baseline-pre-403-login-improvements` |
 | Legacy tag | `pre-403-login-improvements` |
 | Snapshot folder | `backup/pre-403-login-improvements/` (9 files) |
@@ -30,7 +31,7 @@ If the improvements were committed, this is still the correct command. To keep
 history instead of erasing it, use:
 
 ```powershell
-git revert --no-edit <improvement-commit-sha>
+git revert --no-edit 3dcd0ac
 ```
 
 ## Option 2 — revert only these files
