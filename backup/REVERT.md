@@ -10,6 +10,7 @@ imported by the app at runtime.
 | --- | --- | --- |
 | 403 bypasser + login intruder | `a6d7539` | `3dcd0ac` |
 | Scan accuracy (admin/files/AI) | `85d4cca` | `4610eb1` |
+| Recon accuracy (tech/wordlist/files) | `e9642ef` | `066c522` |
 
 ## Baseline (403 bypasser & login intruder)
 
@@ -30,10 +31,19 @@ imported by the app at runtime.
 | Git tag | `pre-scan-accuracy` |
 | Verification harness | `scripts/e2e-scan-accuracy.ts` |
 
-To revert **only** the scan-accuracy change after it has been committed:
+## Baseline (recon accuracy)
+
+| Item | Value |
+| --- | --- |
+| Baseline commit | `e9642ef` — *fix(ai): sanitise newline wordlists from the deep-logic engine* |
+| Improvement commit | `066c522` — *fix(recon): accurate tech fingerprinting, tech-aware wordlists, broader file detection* |
+| Git tag | `pre-recon-accuracy` |
+| Verification harness | `scripts/e2e-scan-accuracy.ts` (30 checks) |
+
+To revert **only** the recon-accuracy change after it has been committed:
 
 ```powershell
-git revert --no-edit 4610eb1
+git revert --no-edit 066c522
 ```
 
 To revert everything to the original v4.1 baseline (destructive):
@@ -44,8 +54,11 @@ git reset --hard a6d7539
 
 ## Isolated revert without touching other work
 
-`git revert 4610eb1` is the safest choice: it preserves history and leaves the
-403 bypasser / login intruder improvements (`3dcd0ac`) in place.
+`git revert 066c522` is the safest choice for this change set: it preserves
+history and leaves the 403 bypasser / login intruder (`3dcd0ac`) and scan
+accuracy (`4610eb1`) improvements in place.
+
+`git revert 4610eb1` reverts only the earlier scan-accuracy change.
 
 The snapshot files are byte-for-byte copies of the baseline versions. They were
 verified with SHA-256 before any edits.
