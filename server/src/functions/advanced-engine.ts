@@ -298,9 +298,12 @@ async function runFuzzer(urlStr: string, log: (m: string) => void, opt: any = {}
 
     if (aiResult.success && aiResult.content) {
         log(`[SUCCESS] AI Deep Logic Engine injected custom architecture mutations!`);
-        aiResult.content.split('\n')
-            .map(line => line.trim().replace(/^\/+/, ''))
-            .filter(Boolean)
+        aiResult.content.split(/\r?\n/)
+            .map(line => line.trim())
+            // Strip list bullets / numbering the model may add despite the prompt.
+            .map(line => line.replace(/^[-*•\d.)\s]+/, '').replace(/^\/+/, ''))
+            // Reject anything that is not a clean relative path fragment.
+            .filter(b => b.length > 0 && b.length <= 120 && !/[\s<>"'\\]/.test(b) && !b.includes('..') && !/^https?:/i.test(b))
             .forEach(b => bases.add(b));
     } else {
         log(`[INFO] AI generation skipped, relying on native core engine heuristics.`);
