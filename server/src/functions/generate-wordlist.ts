@@ -169,6 +169,182 @@ const techWordlists: Record<string, { high: string[]; medium: string[]; low: str
       '/manual/', '/doc/',
     ],
   },
+  nextjs: {
+    high: [
+      '/admin', '/api/admin', '/_next/', '/api/auth/signin', '/api/auth/session',
+    ],
+    medium: [
+      '/api/auth/providers', '/api/auth/csrf', '/_next/static/', '/api/graphql', '/dashboard',
+    ],
+    low: [
+      '/.next/BUILD_ID', '/next.config.js', '/.env.local',
+    ],
+  },
+  shopify: {
+    high: [
+      '/admin', '/admin/login', '/account/login',
+    ],
+    medium: [
+      '/admin/api/', '/cart', '/collections/all', '/products.json',
+    ],
+    low: [
+      '/admin/oauth/authorize', '/.well-known/shopify/monorail',
+    ],
+  },
+  spring: {
+    high: [
+      '/actuator', '/actuator/health', '/actuator/env', '/swagger-ui.html', '/v3/api-docs',
+    ],
+    medium: [
+      '/actuator/heapdump', '/actuator/mappings', '/actuator/configprops', '/h2-console', '/api-docs', '/v2/api-docs',
+    ],
+    low: [
+      '/actuator/jolokia', '/actuator/gateway/routes', '/actuator/threaddump', '/actuator/loggers',
+    ],
+  },
+  rails: {
+    high: [
+      '/admin', '/rails/info', '/rails/info/properties', '/sidekiq',
+    ],
+    medium: [
+      '/users/sign_in', '/assets/', '/cable',
+    ],
+    low: [
+      '/rails/info/routes', '/sidekiq/', '/active_storage/',
+    ],
+  },
+  react: {
+    high: [
+      '/admin', '/dashboard', '/api/admin',
+    ],
+    medium: [
+      '/static/js/main.js.map', '/asset-manifest.json', '/manifest.json',
+    ],
+    low: [
+      '/.env', '/build/asset-manifest.json',
+    ],
+  },
+  angular: {
+    high: [
+      '/admin', '/dashboard',
+    ],
+    medium: [
+      '/assets/config.json', '/main.js.map', '/runtime.js.map',
+    ],
+    low: [
+      '/assets/environment.json', '/3rdpartylicenses.txt',
+    ],
+  },
+  vue: {
+    high: [
+      '/admin', '/dashboard',
+    ],
+    medium: [
+      '/js/app.js.map', '/js/chunk-vendors.js.map', '/config.js',
+    ],
+    low: [
+      '/.env', '/static/js/app.js.map',
+    ],
+  },
+  nuxt: {
+    high: [
+      '/admin', '/api/', '/_nuxt/',
+    ],
+    medium: [
+      '/_nuxt/manifest.json', '/api/auth/', '/dashboard',
+    ],
+    low: [
+      '/.nuxt/', '/static/',
+    ],
+  },
+  gatsby: {
+    high: [
+      '/admin',
+    ],
+    medium: [
+      '/page-data/app-data.json', '/page-data/index/page-data.json',
+    ],
+    low: [
+      '/.cache/', '/static/',
+    ],
+  },
+  strapi: {
+    high: [
+      '/admin', '/admin/auth/login', '/api',
+    ],
+    medium: [
+      '/api/users', '/api/upload', '/admin/init',
+    ],
+    low: [
+      '/api/auth/local', '/uploads/',
+    ],
+  },
+  ghost: {
+    high: [
+      '/ghost', '/ghost/#/signin',
+    ],
+    medium: [
+      '/ghost/api/v3/', '/ghost/api/admin/', '/ghost/api/content/',
+    ],
+    low: [
+      '/ghost/api/v2/', '/members/api/',
+    ],
+  },
+  prestashop: {
+    high: [
+      '/admin-dev', '/backoffice', '/admin123',
+    ],
+    medium: [
+      '/admin-dev/index.php', '/modules/', '/install/',
+    ],
+    low: [
+      '/config/settings.inc.php', '/app/config/parameters.php',
+    ],
+  },
+  tomcat: {
+    high: [
+      '/manager/html', '/host-manager/html',
+    ],
+    medium: [
+      '/manager/status', '/WEB-INF/web.xml', '/examples/',
+    ],
+    low: [
+      '/docs/', '/status',
+    ],
+  },
+  iis: {
+    high: [
+      '/admin/login.aspx', '/Administration',
+    ],
+    medium: [
+      '/web.config.bak', '/Global.asax', '/bin/',
+    ],
+    low: [
+      '/App_Data/', '/trace.axd', '/elmah.axd',
+    ],
+  },
+  vercel: {
+    high: [
+      '/api/admin',
+    ],
+    medium: [
+      '/.vercel/project.json', '/api/',
+    ],
+    low: [
+      '/_next/',
+    ],
+  },
+  netlify: {
+    high: [
+      '/api/admin',
+    ],
+    medium: [
+      '/.netlify/functions/', '/api/',
+    ],
+    low: [
+      '/admin',
+    ],
+  },
 };
 
 // Comprehensive static wordlist - Tier 1 (High confidence)
@@ -354,12 +530,16 @@ export const handler = async (req: Request): Promise<Response> => {
 
     if (techFingerprint) {
       const techKeys = Object.keys(techWordlists);
+      // Normalise names so "Next.js" matches "nextjs", "Spring Boot" matches
+      // "spring", "Ruby on Rails" matches "rails", "Microsoft IIS" matches
+      // "iis", "ASP.NET" matches "aspnet", etc.
+      const normalizeTech = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, '');
       const techSignals = [
         techFingerprint.cms?.toLowerCase(),
         techFingerprint.backend?.toLowerCase(),
         techFingerprint.framework?.toLowerCase(),
         ...(techFingerprint.technologies || []).map((t: string) => t.toLowerCase()),
-      ].filter(Boolean);
+      ].filter(Boolean).map((s: string) => normalizeTech(s));
 
       for (const tech of techKeys) {
         if (techSignals.some((s: string) => s && s.includes(tech))) {

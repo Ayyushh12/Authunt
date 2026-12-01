@@ -445,6 +445,25 @@ const sensitiveFilePaths: Array<{
     { path: '/__pycache__/', category: 'source', severity: 'medium' },
     { path: '/manage.py', category: 'source', severity: 'medium' },
     { path: '/instance/config.py', category: 'credentials', severity: 'critical' },
+
+    // ══════════════════════════════════════════════════════════════
+    // ═══ MODERN / HIGH-VALUE EXPOSURES (2025-2026) ═══
+    // ══════════════════════════════════════════════════════════════
+    { path: '/.bash_history', category: 'credentials', severity: 'critical' },
+    { path: '/.zsh_history', category: 'credentials', severity: 'critical' },
+    { path: '/.bash_profile', category: 'config', severity: 'medium' },
+    { path: '/.bashrc', category: 'config', severity: 'medium' },
+    { path: '/wp-config.php', category: 'config', severity: 'critical', keywords: ['DB_NAME', 'DB_PASSWORD', 'table_prefix'] },
+    { path: '/php.ini', category: 'config', severity: 'high', keywords: ['display_errors', 'extension=', 'memory_limit'] },
+    { path: '/.kube/config', category: 'credentials', severity: 'critical' },
+    { path: '/kubeconfig', category: 'credentials', severity: 'critical' },
+    { path: '/.vscode/sftp.json', category: 'credentials', severity: 'critical' },
+    { path: '/.ftpconfig', category: 'credentials', severity: 'critical' },
+    { path: '/.remote-sync.json', category: 'credentials', severity: 'critical' },
+    { path: '/.claude.json', category: 'credentials', severity: 'high' },
+    { path: '/.claude/settings.json', category: 'credentials', severity: 'high' },
+    { path: '/.env.vault', category: 'credentials', severity: 'critical', minEntropy: 3.5 },
+    { path: '/composer.lock', category: 'config', severity: 'low', keywords: ['packages', 'name', 'version'] },
   ];
 
 // Simple hash for baseline comparison
@@ -498,6 +517,11 @@ function detectArchiveMagic(bytes: Uint8Array): string | null {
   if (bytes.length >= 6 && bytes[0] === 0x37 && bytes[1] === 0x7a && bytes[2] === 0xbc && bytes[3] === 0xaf && bytes[4] === 0x27 && bytes[5] === 0x1c) return '7z';
   if (bytes.length >= 16 && asciiAt(bytes, 0, 15) === 'SQLite format 3') return 'sqlite';
   if (bytes.length >= 4 && asciiAt(bytes, 0, 4) === 'DIRC') return 'git-index';
+  // macOS .DS_Store: 00 00 00 01 "Bud1"
+  if (bytes.length >= 8 && bytes[0] === 0x00 && bytes[1] === 0x00 && bytes[2] === 0x00 && bytes[3] === 0x01 && asciiAt(bytes, 4, 4) === 'Bud1') return 'ds-store';
+  // OLE compound file (Thumbs.db, legacy Office)
+  if (bytes.length >= 8 && bytes[0] === 0xd0 && bytes[1] === 0xcf && bytes[2] === 0x11 && bytes[3] === 0xe0 &&
+    bytes[4] === 0xa1 && bytes[5] === 0xb1 && bytes[6] === 0x1a && bytes[7] === 0xe1) return 'ole';
   return null;
 }
 
@@ -594,6 +618,10 @@ function validateContent(
   if (archive) {
     if (category === 'database' && archive === 'sqlite') {
       hit(60, 'SQLite database magic bytes verified', 'magic-bytes');
+    } else if (archive === 'ds-store') {
+      hit(55, '.DS_Store binary magic verified', 'magic-bytes');
+    } else if (archive === 'ole') {
+      hit(50, 'OLE/Thumbs.db binary structure verified', 'magic-bytes');
     } else if (category === 'backup' || category === 'database') {
       hit(60, `Valid ${archive.toUpperCase()} archive header`, 'magic-bytes');
     } else {
@@ -639,6 +667,24 @@ function validateContent(
       hit(65, 'htpasswd hash entry verified', 'htpasswd');
     } else if (/"private_key"\s*:\s*"-----BEGIN/.test(body)) {
       hit(70, 'Service-account private key verified', 'service-account');
+    } else if (pathLower.includes('history') && (() => {
+      const commandLines = body.split(/\r?\n/).filter(l => /^\s*(?:sudo\s+)?(?:ls|cd|cat|ssh|scp|rsync|git|npm|yarn|pnpm|docker|kubectl|helm|mysql|psql|redis-cli|curl|wget|nano|vim|vi|export|chmod|chown|systemctl|service|apt|apt-get|yum|dnf|brew|python|pip|node|php|composer)\b/.test(l));
+      return commandLines.length >= 3;
+    })()) {
+      hit(60, 'Shell command history verified', 'shell-history');
+    } else if (/apiVersion:\s*v1/.test(body) && /clusters:/.test(body) && /(users:|token:|client-certificate-data:|client-key-data:)/.test(body)) {
+      hit(65, 'Kubernetes kubeconfig verified', 'kubeconfig');
+    } else if (/"host"\s*:/.test(body) && /("password"|"privateKeyPath"|"privateKey"|"username")/.test(body) && /\.(json)$/.test(pathLower)) {
+      hit(60, 'SFTP/editor config credentials verified', 'sftp-config');
+    } else if (/DOTENV_PUBLIC_KEY|DOTENV_VAULT_/.test(body)) {
+      hit(65, 'Encrypted dotenv vault verified', 'env-vault');
+    } else if (/^\s*[{[]/.test(body) && (() => {
+      try {
+        const flat = JSON.stringify(JSON.parse(body)).toLowerCase();
+        return /(api[_-]?key|secret|token|password|private[_-]?key|access[_-]?key|client[_-]?secret)/.test(flat);
+      } catch { return false; }
+    })()) {
+      hit(60, 'JSON document containing secret fields', 'json-secrets');
     } else {
       const assignments = body.match(/(?:^|\n)\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_.-]{1,64}\s*[:=]\s*\S+/g) || [];
       const keywordMatches = (fileInfo.keywords || []).filter(kw => lower.includes(kw.toLowerCase()));
@@ -665,6 +711,8 @@ function validateContent(
       '[core]', '[remote', '<configuration', '<system.web', 'server {', 'server_name', 'proxy_pass',
       'location /', 'apiVersion:', 'kind:', 'services:', 'pipeline {', 'agent any', 'stages:',
       '"dependencies"', '"scripts"', 'FROM ', 'SECRET_KEY', 'DATABASES', 'listen ', 'root ',
+      'image:', 'environment:', 'volumes:', 'script:', 'db_name', 'db_password', 'table_prefix',
+      '[php]', 'display_errors', 'extension=', 'memory_limit',
     ];
     const matched = configTokens.filter(t => lower.includes(t.toLowerCase()));
     if (matched.length >= 2) {

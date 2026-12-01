@@ -91,6 +91,77 @@ async function run() {
       s.writeHead(200, { 'content-type': 'text/plain' });
       s.end('CREATE TABLE users (id int, email varchar(255));\nINSERT INTO users VALUES (1, "a@b.c");\n');
     },
+    '/private.key': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'application/x-pem-file' });
+      s.end('-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA1234567890abcdefghijklmnopqrstuvwxyz\n-----END RSA PRIVATE KEY-----\n');
+    },
+    '/backup.zip': (_q: any, s: any) => {
+      // Real ZIP magic bytes (PK\x03\x04) plus >1 KB of payload, matching the
+      // scanner's minimum-size expectation for archive backups.
+      const buf = Buffer.concat([
+        Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00]),
+        Buffer.from('archive payload containing site files and database dumps\n'.repeat(40)),
+      ]);
+      s.writeHead(200, { 'content-type': 'application/zip' });
+      s.end(buf);
+    },
+    '/phpinfo.php': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'text/html' });
+      s.end('<!doctype html><html><head><title>phpinfo()</title></head><body><h1>PHP Version 8.2.12</h1><table><tr><td>Configuration File</td><td>/etc/php.ini</td></tr><tr><td>SERVER_SOFTWARE</td><td>nginx</td></tr></table></body></html>');
+    },
+    '/app.log': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'text/plain' });
+      s.end('[2026-11-30 10:12:01] ERROR database connection failed\n[2026-11-30 10:12:02] INFO retrying\n[2026-11-30 10:12:03] WARN timeout\n');
+    },
+    '/fake.env': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'text/html' });
+      s.end(GENERIC_HTML('Not Found', '<p>The page you requested could not be found.</p>'));
+    },
+    '/error.json': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'application/json' });
+      s.end(JSON.stringify({ error: 'resource unavailable' }));
+    },
+    '/notes.txt': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'text/plain' });
+      s.end('Welcome to our website. This page contains general information about our team.\n');
+    },
+    '/wp-config.php': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'text/plain' });
+      s.end("<?php\ndefine('DB_NAME', 'wordpress');\ndefine('DB_USER', 'wpuser');\ndefine('DB_PASSWORD', 'S3cret!');\n$table_prefix = 'wp_';\n");
+    },
+    '/docker-compose.yml': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'text/yaml' });
+      s.end('version: "3"\nservices:\n  web:\n    image: nginx:latest\n    environment:\n      - DB_PASSWORD=secret\n    volumes:\n      - ./data:/data\n');
+    },
+    '/kubeconfig': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'text/yaml' });
+      s.end('apiVersion: v1\nkind: Config\nclusters:\n- name: prod\n  cluster:\n    server: https://k8s.example.com\nusers:\n- name: admin\n  user:\n    token: eyJhbGciOiJSUzI1NiJ9.secret\n');
+    },
+    '/.bash_history': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'text/plain' });
+      s.end('cd /var/www\nsudo systemctl restart nginx\nmysql -u root -pSecret123\ngit pull origin main\ncurl https://internal.example.com\n');
+    },
+    '/.DS_Store': (_q: any, s: any) => {
+      const buf = Buffer.concat([
+        Buffer.from([0x00, 0x00, 0x00, 0x01]),
+        Buffer.from('Bud1'),
+        Buffer.alloc(600, 0x20),
+      ]);
+      s.writeHead(200, { 'content-type': 'application/octet-stream' });
+      s.end(buf);
+    },
+    '/.vscode/sftp.json': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'application/json' });
+      s.end(JSON.stringify({ name: 'prod', host: 'sftp.example.com', username: 'deploy', password: 'hunter2', remotePath: '/var/www' }));
+    },
+    '/php.ini': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'text/plain' });
+      s.end('[PHP]\ndisplay_errors = On\nextension=mysqli.so\nmemory_limit = 256M\n');
+    },
+    '/fake-kubeconfig': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'application/json' });
+      s.end(JSON.stringify({ error: 'unauthorized', message: 'login required' }));
+    },
     '/admin': (_q: any, s: any) => {
       s.writeHead(403, { 'content-type': 'text/html' });
       s.end('<html><body>Forbidden — administrative area requires privileges.</body></html>');
@@ -140,7 +211,7 @@ async function run() {
       const scanData = await scan.json();
       const byPath = new Map<string, any>((scanData.results || []).map((r: any) => [r.path, r]));
 
-      const events = await callSse(sensitiveHandler, { domain, additionalPaths: [] });
+      const events = await callSse(sensitiveHandler, { domain, additionalPaths: ['/fake.env', '/error.json', '/notes.txt', '/fake-kubeconfig'] });
       const complete = events.find(e => e.event === 'complete');
       const found = (complete?.data?.results || []) as any[];
       const foundPaths = new Set(found.map(f => f.path));
@@ -154,6 +225,21 @@ async function run() {
         check('B .env reported', foundPaths.has('/.env'), `confidence=${found.find(f => f.path === '/.env')?.confidenceScore}`);
         check('B .git/config reported', foundPaths.has('/.git/config'), `confidence=${found.find(f => f.path === '/.git/config')?.confidenceScore}`);
         check('B backup.sql reported', foundPaths.has('/backup.sql'), `confidence=${found.find(f => f.path === '/backup.sql')?.confidenceScore}`);
+        check('B private.key reported', foundPaths.has('/private.key'), `confidence=${found.find(f => f.path === '/private.key')?.confidenceScore}`);
+        check('B backup.zip reported (magic bytes)', foundPaths.has('/backup.zip'), `confidence=${found.find(f => f.path === '/backup.zip')?.confidenceScore}`);
+        check('B phpinfo.php reported', foundPaths.has('/phpinfo.php'), `confidence=${found.find(f => f.path === '/phpinfo.php')?.confidenceScore}`);
+        check('B app.log reported', foundPaths.has('/app.log'), `confidence=${found.find(f => f.path === '/app.log')?.confidenceScore}`);
+        check('B wp-config.php reported', foundPaths.has('/wp-config.php'), `confidence=${found.find(f => f.path === '/wp-config.php')?.confidenceScore}`);
+        check('B docker-compose.yml reported', foundPaths.has('/docker-compose.yml'), `confidence=${found.find(f => f.path === '/docker-compose.yml')?.confidenceScore}`);
+        check('B kubeconfig reported', foundPaths.has('/kubeconfig'), `confidence=${found.find(f => f.path === '/kubeconfig')?.confidenceScore}`);
+        check('B .bash_history reported', foundPaths.has('/.bash_history'), `confidence=${found.find(f => f.path === '/.bash_history')?.confidenceScore}`);
+        check('B .DS_Store reported (magic)', foundPaths.has('/.DS_Store'), `confidence=${found.find(f => f.path === '/.DS_Store')?.confidenceScore}`);
+        check('B .vscode/sftp.json reported', foundPaths.has('/.vscode/sftp.json'), `confidence=${found.find(f => f.path === '/.vscode/sftp.json')?.confidenceScore}`);
+        check('B php.ini reported', foundPaths.has('/php.ini'), `confidence=${found.find(f => f.path === '/php.ini')?.confidenceScore}`);
+        check('B HTML fake .env NOT reported', !foundPaths.has('/fake.env'), `found=${foundPaths.has('/fake.env')}`);
+        check('B JSON error NOT reported', !foundPaths.has('/error.json'), `found=${foundPaths.has('/error.json')}`);
+        check('B plain prose NOT reported', !foundPaths.has('/notes.txt'), `found=${foundPaths.has('/notes.txt')}`);
+        check('B fake kubeconfig NOT reported', !foundPaths.has('/fake-kubeconfig'), `found=${foundPaths.has('/fake-kubeconfig')}`);
         const admin = byPath.get('/admin');
         check('B /admin is protected not verified', admin?.finalClassification === 'PROTECTED_RESOURCE', `class=${admin?.finalClassification} score=${admin?.confidenceScore}`);
         check('B generic page not verified', byPath.get('/generic')?.finalClassification !== 'VERIFIED_ADMIN', `class=${byPath.get('/generic')?.finalClassification} score=${byPath.get('/generic')?.confidenceScore}`);

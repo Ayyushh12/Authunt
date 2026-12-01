@@ -181,76 +181,97 @@ function detectTechnologies(html: string, headers: Record<string, string>, cooki
     recommendedPaths.push('/admin', '/user/login', '/sites/default/settings.php.bak', '/CHANGELOG.txt');
   }
 
-  // Magento
-  const magentoSignals: TechEvidence[] = [];
-  if (lowerHtml.includes('magento')) magentoSignals.push({ signal: 'Magento keyword', source: 'html', detail: 'Magento mentioned in HTML' });
-  if (lowerHtml.includes('mage/')) magentoSignals.push({ signal: 'Mage directory', source: 'html', detail: 'Magento /mage/ path' });
-  if (cookies.includes('magento')) magentoSignals.push({ signal: 'Magento cookie', source: 'cookie', detail: 'Magento session cookie' });
-  if (headers['x-magento-vary']) magentoSignals.push({ signal: 'X-Magento-Vary header', source: 'header', detail: 'Magento vary header' });
+  // MAGENTO — a bare "magento" mention (marketing copy, docs, blog) is a
+  // classic false positive, so the brand word alone never qualifies. Require a
+  // Magento-specific structural signal.
+  const magentoStrong: TechEvidence[] = [];
+  const magentoWeak: TechEvidence[] = [];
+  if (/\/mage\//.test(lowerHtml) || lowerHtml.includes('/skin/frontend/') || lowerHtml.includes('magento_')) {
+    magentoStrong.push({ signal: 'Magento asset paths', source: 'html', detail: 'Magento /mage/ or /skin/frontend/ asset paths' });
+  }
+  if (cookies.includes('magento')) {
+    magentoStrong.push({ signal: 'Magento cookie', source: 'cookie', detail: 'Magento session cookie' });
+  }
+  if (headers['x-magento-vary']) magentoStrong.push({ signal: 'X-Magento-Vary header', source: 'header', detail: 'Magento vary header' });
+  if (lowerHtml.includes('magento')) magentoWeak.push({ signal: 'Magento keyword', source: 'html', detail: 'Magento mentioned in HTML' });
 
-  if (magentoSignals.length >= 1) {
+  if (magentoStrong.length >= 1 || magentoWeak.length >= 2) {
     cms = cms || 'Magento';
+    const magentoSignals = [...magentoStrong, ...magentoWeak];
     detectedStack.push({
-      name: 'Magento', confidence: Math.min(92, 40 + magentoSignals.length * 18), category: 'cms', evidence: magentoSignals,
+      name: 'Magento', confidence: Math.min(92, (magentoStrong.length ? 70 : 40) + magentoSignals.length * 8), category: 'cms', evidence: magentoSignals,
     });
     recommendedPaths.push('/admin', '/downloader', '/app/etc/local.xml.bak', '/var/log/system.log', '/storage/logs', '/artisan');
   }
 
-  // Shopify
-  const shopifySignals: TechEvidence[] = [];
-  if (lowerHtml.includes('shopify')) shopifySignals.push({ signal: 'Shopify keyword', source: 'html', detail: 'Shopify in HTML' });
-  if (lowerHtml.includes('cdn.shopify.com')) shopifySignals.push({ signal: 'Shopify CDN', source: 'html', detail: 'cdn.shopify.com resources' });
-  if (headers['x-shopify-stage']) shopifySignals.push({ signal: 'X-Shopify-Stage header', source: 'header', detail: 'Shopify stage header' });
+  // SHOPIFY — same rule: an article that mentions "Shopify" is not a Shopify
+  // store. Require the storefront CDN, stage header, or theme markup.
+  const shopifyStrong: TechEvidence[] = [];
+  const shopifyWeak: TechEvidence[] = [];
+  if (lowerHtml.includes('cdn.shopify.com') || lowerHtml.includes('myshopify.com') || lowerHtml.includes('shopify-section') || lowerHtml.includes('shopify-payment')) {
+    shopifyStrong.push({ signal: 'Shopify storefront assets', source: 'html', detail: 'cdn.shopify.com / Shopify theme markup' });
+  }
+  if (headers['x-shopify-stage'] || headers['x-shopid']) {
+    shopifyStrong.push({ signal: 'Shopify headers', source: 'header', detail: 'X-Shopify-Stage / X-ShopId header' });
+  }
+  if (lowerHtml.includes('shopify')) shopifyWeak.push({ signal: 'Shopify keyword', source: 'html', detail: 'Shopify mentioned in HTML' });
 
-  if (shopifySignals.length >= 1) {
+  if (shopifyStrong.length >= 1 || shopifyWeak.length >= 2) {
     cms = cms || 'Shopify';
+    const shopifySignals = [...shopifyStrong, ...shopifyWeak];
     detectedStack.push({
-      name: 'Shopify', confidence: Math.min(90, 45 + shopifySignals.length * 15), category: 'cms', evidence: shopifySignals,
+      name: 'Shopify', confidence: Math.min(90, (shopifyStrong.length ? 75 : 45) + shopifySignals.length * 8), category: 'cms', evidence: shopifySignals,
     });
     recommendedPaths.push('/admin');
   }
 
   // ── FRAMEWORK DETECTION — MULTI-SIGNAL ──
 
-  // Laravel
-  const laravelSignals: TechEvidence[] = [];
-  if (cookies.includes('laravel_session')) laravelSignals.push({ signal: 'Laravel session cookie', source: 'cookie', detail: 'laravel_session cookie detected' });
-  if (lowerHtml.includes('laravel')) laravelSignals.push({ signal: 'Laravel keyword', source: 'html', detail: 'Laravel mentioned in HTML' });
-  if (html.includes('csrf-token')) laravelSignals.push({ signal: 'CSRF token meta', source: 'html', detail: 'CSRF token meta tag (common in Laravel)' });
-  if (cookies.includes('XSRF-TOKEN')) laravelSignals.push({ signal: 'XSRF-TOKEN cookie', source: 'cookie', detail: 'Laravel XSRF protection cookie' });
+  // LARAVEL — the word "laravel" appears on countless agency sites. Only
+  // session/CSRF cookies or the framework's own meta tag corroborate it.
+  const laravelStrong: TechEvidence[] = [];
+  const laravelWeak: TechEvidence[] = [];
+  if (cookies.includes('laravel_session')) laravelStrong.push({ signal: 'Laravel session cookie', source: 'cookie', detail: 'laravel_session cookie detected' });
+  if (cookies.includes('XSRF-TOKEN')) laravelStrong.push({ signal: 'XSRF-TOKEN cookie', source: 'cookie', detail: 'Laravel XSRF protection cookie' });
+  if (html.includes('name="csrf-token"') || html.includes("name='csrf-token'")) laravelStrong.push({ signal: 'CSRF token meta', source: 'html', detail: 'Laravel csrf-token meta tag' });
+  if (lowerHtml.includes('laravel')) laravelWeak.push({ signal: 'Laravel keyword', source: 'html', detail: 'Laravel mentioned in HTML' });
 
-  if (laravelSignals.length >= 1) {
+  if (laravelStrong.length >= 1 && (laravelWeak.length >= 1 || laravelStrong.length >= 2 || cookies.includes('laravel_session'))) {
     framework = framework || 'Laravel';
     detectedStack.push({
-      name: 'Laravel', confidence: Math.min(92, 40 + laravelSignals.length * 18), category: 'framework', evidence: laravelSignals,
+      name: 'Laravel', confidence: Math.min(92, 60 + laravelStrong.length * 10), category: 'framework', evidence: [...laravelStrong, ...laravelWeak],
     });
     recommendedPaths.push('/admin', '/nova', '/horizon', '/telescope', '/log-viewer', '/storage/.env', '/.env', '/storage/logs/laravel.log');
   }
 
-  // Django
-  const djangoSignals: TechEvidence[] = [];
-  if (cookies.includes('csrftoken')) djangoSignals.push({ signal: 'Django CSRF cookie', source: 'cookie', detail: 'csrftoken cookie (Django default)' });
-  if (lowerHtml.includes('django')) djangoSignals.push({ signal: 'Django keyword', source: 'html', detail: 'Django mentioned in HTML' });
-  if (lowerHtml.includes('__admin_media_prefix__')) djangoSignals.push({ signal: 'Admin media prefix', source: 'html', detail: 'Django admin media prefix JS global' });
+  // DJANGO — csrftoken is the Django default cookie name; the brand word alone
+  // is not enough.
+  const djangoStrong: TechEvidence[] = [];
+  const djangoWeak: TechEvidence[] = [];
+  if (cookies.includes('csrftoken')) djangoStrong.push({ signal: 'Django CSRF cookie', source: 'cookie', detail: 'csrftoken cookie (Django default)' });
+  if (lowerHtml.includes('__admin_media_prefix__')) djangoStrong.push({ signal: 'Admin media prefix', source: 'html', detail: 'Django admin media prefix JS global' });
+  if (lowerHtml.includes('csrfmiddlewaretoken')) djangoStrong.push({ signal: 'CSRF middleware token', source: 'html', detail: 'csrfmiddlewaretoken form field' });
+  if (lowerHtml.includes('django')) djangoWeak.push({ signal: 'Django keyword', source: 'html', detail: 'Django mentioned in HTML' });
 
-  if (djangoSignals.length >= 1) {
+  if (djangoStrong.length >= 1 || djangoWeak.length >= 2) {
     framework = framework || 'Django';
     detectedStack.push({
-      name: 'Django', confidence: Math.min(90, 45 + djangoSignals.length * 15), category: 'framework', evidence: djangoSignals,
+      name: 'Django', confidence: Math.min(90, (djangoStrong.length ? 65 : 45) + (djangoStrong.length + djangoWeak.length) * 8), category: 'framework', evidence: [...djangoStrong, ...djangoWeak],
     });
     recommendedPaths.push('/admin', '/admin/login', '/settings.py.bak', '/static/admin/');
   }
 
-  // Spring Boot
-  const springSignals: TechEvidence[] = [];
-  if (headers['x-application-context']) springSignals.push({ signal: 'X-Application-Context header', source: 'header', detail: 'Spring Boot application context header' });
-  if (lowerHtml.includes('spring')) springSignals.push({ signal: 'Spring keyword', source: 'html', detail: 'Spring mentioned in HTML' });
-  if (html.includes('whitelabel error page')) springSignals.push({ signal: 'Whitelabel error', source: 'html', detail: 'Spring Boot default error page' });
-
-  if (springSignals.length >= 1) {
+  // SPRING BOOT — the English word "spring" is far too common. Require the
+  // application-context header, the Whitelabel error page, or a Spring class.
+  const springStrong: TechEvidence[] = [];
+  if (headers['x-application-context']) springStrong.push({ signal: 'X-Application-Context header', source: 'header', detail: 'Spring Boot application context header' });
+  if (lowerHtml.includes('whitelabel error page') || lowerHtml.includes('org.springframework')) {
+    springStrong.push({ signal: 'Spring Boot error page', source: 'html', detail: 'Whitelabel error page / Spring class reference' });
+  }
+  if (springStrong.length >= 1) {
     framework = framework || 'Spring Boot';
     detectedStack.push({
-      name: 'Spring Boot', confidence: Math.min(90, 40 + springSignals.length * 18), category: 'framework', evidence: springSignals,
+      name: 'Spring Boot', confidence: Math.min(90, 65 + springStrong.length * 10), category: 'framework', evidence: springStrong,
     });
     recommendedPaths.push('/actuator', '/actuator/health', '/actuator/env', '/admin', '/swagger-ui.html', '/api-docs');
   }
@@ -302,61 +323,64 @@ function detectTechnologies(html: string, headers: Record<string, string>, cooki
 
   // ── EXTENDED TECHNOLOGY DETECTION v4.1 ──
 
-  // Wix
-  if (lowerHtml.includes('wix.com') || lowerHtml.includes('wixstatic.com') || lowerHtml.includes('_wix_browser_sess')) {
-    const wixEv: TechEvidence[] = [];
-    if (lowerHtml.includes('wix.com')) wixEv.push({ signal: 'Wix.com reference', source: 'html', detail: 'Wix platform reference in HTML' });
-    if (lowerHtml.includes('wixstatic.com')) wixEv.push({ signal: 'Wix static CDN', source: 'html', detail: 'Wix static asset CDN' });
+  // Wix — platform CDN markers only; the word "wix" is not enough.
+  const wixStrong: TechEvidence[] = [];
+  if (lowerHtml.includes('wixstatic.com')) wixStrong.push({ signal: 'Wix static CDN', source: 'html', detail: 'Wix static asset CDN' });
+  if (lowerHtml.includes('_wix_browser_sess') || cookies.includes('_wix_browser_sess')) wixStrong.push({ signal: 'Wix session cookie', source: 'cookie', detail: 'Wix browser session cookie' });
+  if (wixStrong.length >= 1) {
     cms = cms || 'Wix';
-    detectedStack.push({ name: 'Wix', confidence: Math.min(95, 50 + wixEv.length * 20), category: 'cms', evidence: wixEv });
+    detectedStack.push({ name: 'Wix', confidence: Math.min(95, 70 + wixStrong.length * 10), category: 'cms', evidence: wixStrong });
   }
 
-  // Squarespace
-  if (lowerHtml.includes('squarespace') || lowerHtml.includes('static.squarespace.com')) {
-    const sqEv: TechEvidence[] = [];
-    if (lowerHtml.includes('squarespace')) sqEv.push({ signal: 'Squarespace keyword', source: 'html', detail: 'Squarespace in HTML' });
-    if (lowerHtml.includes('static.squarespace.com')) sqEv.push({ signal: 'Squarespace CDN', source: 'html', detail: 'Squarespace static CDN' });
+  // Squarespace — require the platform CDN or its asset host.
+  const sqStrong: TechEvidence[] = [];
+  if (lowerHtml.includes('static.squarespace.com') || lowerHtml.includes('squarespace-cdn.com')) {
+    sqStrong.push({ signal: 'Squarespace CDN', source: 'html', detail: 'Squarespace static/CDN host' });
+  }
+  if (sqStrong.length >= 1) {
     cms = cms || 'Squarespace';
-    detectedStack.push({ name: 'Squarespace', confidence: Math.min(92, 55 + sqEv.length * 18), category: 'cms', evidence: sqEv });
+    detectedStack.push({ name: 'Squarespace', confidence: Math.min(92, 72 + sqStrong.length * 8), category: 'cms', evidence: sqStrong });
   }
 
-  // Ghost CMS
-  const ghostSignals: TechEvidence[] = [];
-  if (lowerHtml.includes('ghost-url')) ghostSignals.push({ signal: 'ghost-url meta', source: 'html', detail: 'Ghost CMS URL meta tag' });
-  if (lowerHtml.includes('ghost.org')) ghostSignals.push({ signal: 'ghost.org reference', source: 'html', detail: 'Ghost.org in HTML' });
-  if (lowerHtml.includes('content/images/')) ghostSignals.push({ signal: 'Ghost images path', source: 'html', detail: 'Ghost default image path' });
-  if (ghostSignals.length >= 1) {
+  // Ghost CMS — ghost-url meta or the default content/images path plus brand.
+  const ghostStrong: TechEvidence[] = [];
+  if (lowerHtml.includes('ghost-url') || lowerHtml.includes('data-ghost')) ghostStrong.push({ signal: 'ghost-url meta', source: 'html', detail: 'Ghost CMS URL/data meta tag' });
+  if (lowerHtml.includes('/ghost/') && lowerHtml.includes('ghost')) ghostStrong.push({ signal: 'Ghost asset path', source: 'html', detail: 'Ghost /ghost/ asset path' });
+  if (ghostStrong.length >= 1) {
     cms = cms || 'Ghost';
-    detectedStack.push({ name: 'Ghost', confidence: Math.min(90, 45 + ghostSignals.length * 15), category: 'cms', evidence: ghostSignals });
+    detectedStack.push({ name: 'Ghost', confidence: Math.min(90, 70 + ghostStrong.length * 8), category: 'cms', evidence: ghostStrong });
     recommendedPaths.push('/ghost', '/ghost/api/v3/', '/ghost/api/admin/');
   }
 
-  // PrestaShop
-  const prestaSignals: TechEvidence[] = [];
-  if (lowerHtml.includes('prestashop')) prestaSignals.push({ signal: 'PrestaShop keyword', source: 'html', detail: 'PrestaShop in HTML' });
-  if (lowerHtml.includes('/modules/prestashop')) prestaSignals.push({ signal: 'PrestaShop modules', source: 'html', detail: 'PrestaShop modules directory' });
-  if (cookies.includes('PrestaShop')) prestaSignals.push({ signal: 'PrestaShop cookie', source: 'cookie', detail: 'PrestaShop session cookie' });
-  if (prestaSignals.length >= 1) {
+  // PrestaShop — require the module path or the PrestaShop JS global.
+  const prestaStrong: TechEvidence[] = [];
+  if (lowerHtml.includes('/modules/prestashop') || lowerHtml.includes('var prestashop')) {
+    prestaStrong.push({ signal: 'PrestaShop modules/JS', source: 'html', detail: 'PrestaShop module path or prestashop JS global' });
+  }
+  if (cookies.includes('PrestaShop')) prestaStrong.push({ signal: 'PrestaShop cookie', source: 'cookie', detail: 'PrestaShop session cookie' });
+  if (prestaStrong.length >= 1) {
     cms = cms || 'PrestaShop';
-    detectedStack.push({ name: 'PrestaShop', confidence: Math.min(90, 45 + prestaSignals.length * 15), category: 'cms', evidence: prestaSignals });
+    detectedStack.push({ name: 'PrestaShop', confidence: Math.min(90, 70 + prestaStrong.length * 8), category: 'cms', evidence: prestaStrong });
     recommendedPaths.push('/admin-dev', '/admin123', '/backoffice');
   }
 
-  // Strapi
-  const strapiSignals: TechEvidence[] = [];
-  if (lowerHtml.includes('strapi')) strapiSignals.push({ signal: 'Strapi keyword', source: 'html', detail: 'Strapi in HTML' });
-  if (headers['x-powered-by']?.toLowerCase().includes('strapi')) strapiSignals.push({ signal: 'Strapi header', source: 'header', detail: 'Strapi X-Powered-By' });
-  if (strapiSignals.length >= 1) {
+  // Strapi — header, or the admin asset bundle signature.
+  const strapiStrong: TechEvidence[] = [];
+  if (headers['x-powered-by']?.toLowerCase().includes('strapi')) strapiStrong.push({ signal: 'Strapi header', source: 'header', detail: 'Strapi X-Powered-By' });
+  if (lowerHtml.includes('strapi') && (lowerHtml.includes('/admin/') || lowerHtml.includes('strapi.io'))) {
+    strapiStrong.push({ signal: 'Strapi admin assets', source: 'html', detail: 'Strapi admin bundle/API reference' });
+  }
+  if (strapiStrong.length >= 1) {
     framework = framework || 'Strapi';
-    detectedStack.push({ name: 'Strapi', confidence: Math.min(88, 50 + strapiSignals.length * 18), category: 'framework', evidence: strapiSignals });
+    detectedStack.push({ name: 'Strapi', confidence: Math.min(88, 70 + strapiStrong.length * 8), category: 'framework', evidence: strapiStrong });
     recommendedPaths.push('/admin', '/strapi', '/api');
   }
 
-  // Gatsby
-  if (lowerHtml.includes('gatsby') || lowerHtml.includes('__gatsby')) {
-    const ev: TechEvidence[] = [{ signal: 'Gatsby data', source: 'html', detail: 'Gatsby static site generator detected' }];
+  // Gatsby — the __gatsby runtime marker, not a blog post about Gatsby.
+  if (lowerHtml.includes('__gatsby') || lowerHtml.includes('___gatsby')) {
+    const ev: TechEvidence[] = [{ signal: 'Gatsby runtime', source: 'html', detail: 'Gatsby __gatsby runtime markup' }];
     framework = framework || 'Gatsby';
-    detectedStack.push({ name: 'Gatsby', confidence: 82, category: 'framework', evidence: ev });
+    detectedStack.push({ name: 'Gatsby', confidence: 85, category: 'framework', evidence: ev });
   }
 
   // Nuxt.js
@@ -369,14 +393,19 @@ function detectTechnologies(html: string, headers: Record<string, string>, cooki
     recommendedPaths.push('/admin', '/api/', '/_nuxt/');
   }
 
-  // Angular
-  if (lowerHtml.includes('ng-app') || lowerHtml.includes('ng-version') || lowerHtml.includes('angular')) {
-    const ev: TechEvidence[] = [];
-    if (lowerHtml.includes('ng-version')) ev.push({ signal: 'ng-version attribute', source: 'html', detail: 'Angular version attribute' });
-    if (lowerHtml.includes('ng-app')) ev.push({ signal: 'ng-app directive', source: 'html', detail: 'AngularJS ng-app directive' });
-    if (lowerHtml.includes('angular')) ev.push({ signal: 'Angular keyword', source: 'html', detail: 'Angular in HTML' });
+  // Angular — require an Angular-specific directive/attribute; the word
+  // "angular" alone is common prose.
+  const angularStrong: TechEvidence[] = [];
+  if (lowerHtml.includes('ng-version')) angularStrong.push({ signal: 'ng-version attribute', source: 'html', detail: 'Angular version attribute' });
+  if (lowerHtml.includes('ng-app') || lowerHtml.includes('ng-controller') || lowerHtml.includes('ng-model')) {
+    angularStrong.push({ signal: 'Angular directives', source: 'html', detail: 'AngularJS ng-* directives' });
+  }
+  if (lowerHtml.includes('angular.min.js') || lowerHtml.includes('angular.js')) {
+    angularStrong.push({ signal: 'Angular script', source: 'html', detail: 'AngularJS script inclusion' });
+  }
+  if (angularStrong.length >= 1) {
     framework = framework || 'Angular';
-    detectedStack.push({ name: 'Angular', confidence: Math.min(88, 45 + ev.length * 15), category: 'framework', evidence: ev });
+    detectedStack.push({ name: 'Angular', confidence: Math.min(88, 65 + angularStrong.length * 8), category: 'framework', evidence: angularStrong });
   }
 
   // Vue.js
@@ -432,6 +461,41 @@ function detectTechnologies(html: string, headers: Record<string, string>, cooki
       name: 'Sucuri WAF', confidence: 90, category: 'waf',
       evidence: [{ signal: 'Sucuri detection', source: 'header', detail: 'Sucuri WAF/CDN detected' }],
     });
+  }
+
+  // ── HOSTING / EDGE PLATFORMS (header-based, high confidence) ──
+  if (headers['x-vercel-id'] || serverHeader === 'vercel') {
+    detectedStack.push({ name: 'Vercel', confidence: 95, category: 'hosting', evidence: [{ signal: 'Vercel headers', source: 'header', detail: 'x-vercel-id / Server: Vercel' }] });
+  }
+  if (headers['x-nf-request-id'] || serverHeader.includes('netlify')) {
+    detectedStack.push({ name: 'Netlify', confidence: 95, category: 'hosting', evidence: [{ signal: 'Netlify headers', source: 'header', detail: 'x-nf-request-id' }] });
+  }
+  if (headers['x-fastly-request-id'] || headers['fastly-debug-digest']) {
+    detectedStack.push({ name: 'Fastly', confidence: 92, category: 'hosting', evidence: [{ signal: 'Fastly headers', source: 'header', detail: 'x-fastly-request-id' }] });
+  }
+  if (headers['x-azure-ref'] || headers['x-msedge-ref']) {
+    detectedStack.push({ name: 'Azure', confidence: 90, category: 'hosting', evidence: [{ signal: 'Azure headers', source: 'header', detail: 'x-azure-ref / x-msedge-ref' }] });
+  }
+  if (headers['x-github-request-id']) {
+    detectedStack.push({ name: 'GitHub', confidence: 90, category: 'hosting', evidence: [{ signal: 'GitHub infrastructure', source: 'header', detail: 'x-github-request-id' }] });
+  }
+  if (headers['x-shopify-stage'] || headers['x-shopid']) {
+    // already detected as CMS above; keep hosting evidence too
+    if (!detectedStack.find(t => t.name === 'Shopify')) {
+      detectedStack.push({ name: 'Shopify', confidence: 90, category: 'cms', evidence: [{ signal: 'Shopify headers', source: 'header', detail: 'X-Shopify-Stage / X-ShopId' }] });
+    }
+  }
+
+  // ── RESOLVE PRIMARY CMS / FRAMEWORK BY STRONGEST EVIDENCE ──
+  // A weak keyword match must never outrank a strong structural match (e.g.
+  // "Magento" mentioned on vercel.com must not beat a confirmed Next.js).
+  const cmsCandidates = detectedStack.filter(t => t.category === 'cms');
+  if (cmsCandidates.length > 0) {
+    cms = [...cmsCandidates].sort((a, b) => b.confidence - a.confidence)[0].name;
+  }
+  const frameworkCandidates = detectedStack.filter(t => t.category === 'framework');
+  if (frameworkCandidates.length > 0) {
+    framework = [...frameworkCandidates].sort((a, b) => b.confidence - a.confidence)[0].name;
   }
 
   // Calculate overall confidence
@@ -544,6 +608,8 @@ export const handler = async (req: Request): Promise<Response> => {
     console.log(`[AuthHunt] Fingerprinting technology stack for ${domain}`);
 
     let url = `https://${domain}`;
+    let usedProtocol: 'https' | 'http' = 'https';
+    let finalUrl = url;
     let controller = new AbortController();
     let timeoutId = setTimeout(() => controller.abort(), 15000);
 
@@ -567,6 +633,7 @@ export const handler = async (req: Request): Promise<Response> => {
         clearTimeout(timeoutId);
         if (e?.name === 'AbortError' || e?.name === 'TimeoutError') throw e;
         url = `http://${domain}`;
+        usedProtocol = 'http';
         controller = new AbortController();
         timeoutId = setTimeout(() => controller.abort(), 15000);
         return fetch(url, {
@@ -577,6 +644,7 @@ export const handler = async (req: Request): Promise<Response> => {
         });
       });
 
+      finalUrl = response.url || url;
       response.headers.forEach((value, key) => {
         headers[key.toLowerCase()] = value;
       });
@@ -589,19 +657,25 @@ export const handler = async (req: Request): Promise<Response> => {
       console.error('[AuthHunt] Failed to fetch homepage:', error);
     }
 
-    // Check robots.txt
+    // Check robots.txt (use the protocol that actually answered)
     let robotsHints: string[] = [];
     try {
-      const robotsRes = await fetch(`https://${domain}/robots.txt`, {
+      const robotsRes = await fetch(`${usedProtocol}://${domain}/robots.txt`, {
         signal: AbortSignal.timeout(10000),
       });
       if (robotsRes.ok) {
         const robotsTxt = await robotsRes.text();
-        const matches = robotsTxt.match(/Disallow:\s*([^\s]+)/gi);
+        const matches = robotsTxt.match(/Disallow:\s*([^\s#]+)/gi);
         if (matches) {
           robotsHints = matches
             .map(m => m.replace(/Disallow:\s*/i, '').trim())
-            .filter(p => p.includes('admin') || p.includes('login') || p.includes('dashboard') || p.includes('panel'));
+            .filter(p => p.startsWith('/') && p.length > 1 && p.length < 120)
+            // Ignore wildcard/extension/query rules that are not real paths.
+            .filter(p => !p.includes('*') && !p.includes('$') && !p.includes('?') && !p.includes('#'))
+            // Prefer paths that look administrative or sensitive, but keep a
+            // couple of other concrete paths as low-priority hints.
+            .filter((p, i, arr) => arr.findIndex(x => x.toLowerCase() === p.toLowerCase()) === i)
+            .slice(0, 40);
         }
       } else {
         try { await robotsRes.text(); } catch { } // FIX STUCK/HANG: Consume body early to drop TCP socket
@@ -628,6 +702,8 @@ export const handler = async (req: Request): Promise<Response> => {
         fingerprint,
         adaptiveWordlist,
         robotsHints,
+        protocol: usedProtocol,
+        finalUrl,
         html,
       }),
       { headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
