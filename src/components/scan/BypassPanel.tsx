@@ -14,10 +14,14 @@ interface BypassResult {
     statusCode: number;
     contentLength: number;
     success: boolean;
+    kind?: 'bypass' | 'partial';
     evidence: string;
     headers?: Record<string, string>;
     responseTime: number;
     confidence?: 'high' | 'medium' | 'low';
+    alsoVia?: string[];
+    method?: string;
+    title?: string;
 }
 
 interface BypassStats {
@@ -65,6 +69,7 @@ export function BypassPanel() {
     const [domain, setDomain] = useState('');
     const [targetPath, setTargetPath] = useState('');
     const [originalStatus, setOriginalStatus] = useState(403);
+    const [mode, setMode] = useState<'fast' | 'balanced' | 'deep'>('balanced');
     const [isRunning, setIsRunning] = useState(false);
     const [results, setResults] = useState<BypassResult[]>([]);
     const [stats, setStats] = useState<BypassStats | null>(null);
@@ -75,6 +80,8 @@ export function BypassPanel() {
     const resultsRef = useRef<HTMLDivElement>(null);
     const abortRef = useRef<AbortController | null>(null);
     const resultsCountRef = useRef(0);
+    const statsRef = useRef<BypassStats | null>(null);
+    const sseEventRef = useRef('');
     const scanPhaseRef = useRef<'idle' | 'baseline' | 'scanning' | 'complete'>('idle');
     const lastEventTimeRef = useRef<number>(0);
     const idleTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -152,11 +159,11 @@ export function BypassPanel() {
     }, [cleanupScan]);
 
     const processSSELines = useCallback((lines: string[], setResultsFn: typeof setResults) => {
-        let currentEvent = '';
         for (const line of lines) {
             if (line.startsWith('event: ')) {
-                currentEvent = line.slice(7).trim();
+                sseEventRef.current = line.slice(7).trim();
             } else if (line.startsWith('data: ')) {
+                const currentEvent = sseEventRef.current;
                 const rawData = line.slice(6);
                 try {
                     const data = JSON.parse(rawData);
@@ -173,15 +180,21 @@ export function BypassPanel() {
                             tested: data.tested || 0,
                             total: data.total || 0,
                             message: data.message || '',
-                            found: data.found || 0,
+                            found: data.found || data.successCount || 0,
                             phase,
                         });
                     } else if (currentEvent === 'result') {
                         resultsCountRef.current += 1;
                         setResultsFn(prev => [...prev, data]);
+                    } else if (currentEvent === 'result_update') {
+                        setResultsFn(prev => prev.map(item =>
+                            item.technique === data.technique && item.url === data.url
+                                ? { ...item, ...data }
+                                : item));
                     } else if (currentEvent === 'complete') {
                         const finalResults = data.results || [];
                         resultsCountRef.current = finalResults.length;
+                        statsRef.current = data.stats || null;
                         setResultsFn(finalResults);
                         setStats(data.stats || null);
                         setScanPhase('complete');
@@ -189,6 +202,7 @@ export function BypassPanel() {
                         toast.error(data.error || 'Scan failed');
                     }
                 } catch { }
+                sseEventRef.current = '';
             }
         }
     }, [resetIdleTimeout]);
@@ -211,6 +225,7 @@ export function BypassPanel() {
         setLiveProgress(null);
         setScanPhase('baseline');
         resultsCountRef.current = 0;
+        statsRef.current = null;
 
         const startTime = Date.now();
         timerRef.current = setInterval(() => {
@@ -230,6 +245,7 @@ export function BypassPanel() {
                     domain: cleanDomain,
                     targetPath: cleanPath,
                     originalStatus,
+                    mode,
                 }),
                 signal: controller.signal,
             });
@@ -274,6 +290,7 @@ export function BypassPanel() {
                 if (data.error) throw new Error(data.error);
                 const finalResults = data.results || [];
                 resultsCountRef.current = finalResults.length;
+                statsRef.current = data.stats || null;
                 setResults(finalResults);
                 setStats(data.stats || null);
                 setScanPhase('complete');
@@ -283,7 +300,7 @@ export function BypassPanel() {
                 setScanPhase('complete');
             }
 
-            const successCount = resultsCountRef.current;
+            const successCount = statsRef.current?.successCount ?? 0;
             if (successCount > 0) {
                 toast.success(`Found ${successCount} bypass(es)!`);
             } else {
@@ -299,7 +316,7 @@ export function BypassPanel() {
         } finally {
             cleanupScan();
         }
-    }, [domain, targetPath, originalStatus, processSSELines, resetIdleTimeout, cleanupScan]);
+    }, [domain, targetPath, originalStatus, mode, processSSELines, resetIdleTimeout, cleanupScan]);
 
     const handleToggleCard = useCallback((idx: number) => {
         setExpandedIndex(prev => prev === idx ? null : idx);
@@ -385,6 +402,29 @@ export function BypassPanel() {
                             </Button>
                         )}
                     </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Scan Depth</span>
+                    {(['fast', 'balanced', 'deep'] as const).map(level => (
+                        <button
+                            key={level}
+                            type="button"
+                            onClick={() => setMode(level)}
+                            disabled={isRunning}
+                            className={cn(
+                                'px-3 py-1 rounded-md text-[10px] font-bold uppercase tracking-wider border transition-all capitalize disabled:opacity-50',
+                                mode === level
+                                    ? 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40 shadow-[0_0_10px_rgba(99,102,241,0.15)]'
+                                    : 'bg-muted/20 text-muted-foreground border-border/40 hover:border-indigo-500/30',
+                            )}
+                        >
+                            {level}
+                        </button>
+                    ))}
+                    <span className="text-[10px] text-muted-foreground/70 ml-auto hidden md:block">
+                        {mode === 'fast' ? 'Headers, host & core path tricks' : mode === 'balanced' ? 'Adds encoding, protocol & method variants' : 'Full arsenal incl. fuzzing, CRLF & routes'}
+                    </span>
                 </div>
 
                 <div className="flex flex-wrap gap-1.5">
@@ -584,6 +624,21 @@ const ResultCard = React.memo(({ result, isExpanded, onToggle }: { result: Bypas
 
                 <span className="text-xs text-foreground truncate flex-1 font-mono">{result.technique}</span>
 
+                {result.alsoVia && result.alsoVia.length > 0 && (
+                    <span
+                        className="px-1.5 py-0.5 rounded text-[8px] font-bold bg-indigo-500/15 text-indigo-300 border border-indigo-500/20 shrink-0"
+                        title={`Same response also reachable via: ${result.alsoVia.join(', ')}`}
+                    >
+                        +{result.alsoVia.length} via
+                    </span>
+                )}
+
+                {result.method && result.method !== 'GET' && (
+                    <span className="px-1.5 py-0.5 rounded text-[8px] font-bold bg-muted/30 text-muted-foreground shrink-0">
+                        {result.method}
+                    </span>
+                )}
+
                 <span className="text-[10px] text-muted-foreground shrink-0">{result.contentLength}b</span>
                 <span className="text-[10px] text-muted-foreground shrink-0">{result.responseTime}ms</span>
 
@@ -623,6 +678,12 @@ const ResultCard = React.memo(({ result, isExpanded, onToggle }: { result: Bypas
                             <ExternalLink className="w-3 h-3" />
                         </button>
                     </div>
+                    {result.alsoVia && result.alsoVia.length > 0 && (
+                        <div className="flex items-start gap-2">
+                            <span className="text-[10px] text-muted-foreground shrink-0">Also via:</span>
+                            <span className="text-[10px] text-indigo-300/90 font-mono">{result.alsoVia.join(' · ')}</span>
+                        </div>
+                    )}
                     {result.headers && Object.keys(result.headers).length > 0 && (
                         <div>
                             <span className="text-[10px] text-muted-foreground">Headers used:</span>

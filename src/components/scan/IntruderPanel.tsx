@@ -21,6 +21,8 @@ interface IntruderResult {
     match: boolean;
     confidence: number;
     confidenceLevel: 'HIGH' | 'MEDIUM' | 'LOW' | 'NONE';
+    findingType?: 'login-success' | 'mfa-required' | 'password-change-required' | 'account-locked' | 'username-enumeration' | 'none';
+    authState?: 'authenticated' | 'mfa' | 'password-change' | 'locked' | 'invalid' | 'unknown';
     matchReason: string;
     matchSignals: string[];
     responseSnippet: string;
@@ -29,15 +31,23 @@ interface IntruderResult {
     isWafBlocked: boolean;
     wafName?: string;
     grepExtracts?: Record<string, string>;
+    requestUrl?: string;
+    requestMethod?: string;
+    curlCommand?: string;
+    retryAfter?: number;
 }
 
 interface IntruderStats {
     totalTested: number;
+    totalPlanned?: number;
+    truncated?: boolean;
     matchCount: number;
     highConfidenceCount: number;
     mediumConfidenceCount: number;
+    lowConfidenceCount?: number;
     rateLimitedCount: number;
     wafBlockedCount: number;
+    findingCounts?: Record<string, number>;
     baseline: {
         status: number;
         contentLength: number;
@@ -52,11 +62,14 @@ interface IntruderStats {
         usernameField: string;
         passwordField: string;
         hasCsrf: boolean;
+        isJsonEndpoint?: boolean;
     };
     wordlistSize: number;
     attackMode: string;
     avgResponseTime: number;
     adaptiveThrottleActivated: boolean;
+    elapsedMs?: number;
+    timedOut?: boolean;
 }
 
 type AttackMode = 'sniper' | 'pitchfork' | 'cluster-bomb' | 'credential-stuffing';
@@ -112,7 +125,7 @@ export function IntruderPanel() {
     const [adaptiveThrottle, setAdaptiveThrottle] = useState(true);
     const [refreshCsrf, setRefreshCsrf] = useState(false);
     const [successIndicators, setSuccessIndicators] = useState('dashboard,welcome,logout,my account,profile,signed in,logged in');
-    const [failureIndicators, setFailureIndicators] = useState('invalid,incorrect,wrong,failed,error,denied,try again,bad credentials,unauthorized');
+    const [failureIndicators, setFailureIndicators] = useState('invalid,incorrect,wrong,failed,denied,try again,bad credentials,unauthorized');
     const [matchRegex, setMatchRegex] = useState('');
     const [negativeMatchRegex, setNegativeMatchRegex] = useState('');
     const [responseTimeThreshold, setResponseTimeThreshold] = useState(0);
@@ -130,6 +143,9 @@ export function IntruderPanel() {
     const containerRef = useRef<HTMLDivElement>(null);
     const tableRef = useRef<HTMLDivElement>(null);
     const abortRef = useRef<AbortController | null>(null);
+    const sseEventRef = useRef('');
+    const resultsCountRef = useRef(0);
+    const [liveProgress, setLiveProgress] = useState<{ tested: number; total: number; message: string; matchCount: number; phase?: string } | null>(null);
 
     useEffect(() => {
         return () => {
@@ -159,6 +175,9 @@ export function IntruderPanel() {
         setElapsedTime(0);
         setExpandedIndex(null);
         setIntruderTab('results');
+        setLiveProgress(null);
+        resultsCountRef.current = 0;
+        sseEventRef.current = '';
 
         const startTime = Date.now();
         timerRef.current = setInterval(() => {
@@ -232,13 +251,76 @@ export function IntruderPanel() {
                 throw new Error(errMsg);
             }
 
-            const data = await response.json();
-            if (data.error) throw new Error(data.error);
+            const responseContentType = response.headers.get('content-type') || '';
+            let finalStats: IntruderStats | null = null;
+            let streamedResults = 0;
 
-            setResults(data.results || []);
-            setStats(data.stats || null);
+            const processSSELines = (lines: string[]) => {
+                for (const line of lines) {
+                    if (line.startsWith('event: ')) {
+                        sseEventRef.current = line.slice(7).trim();
+                    } else if (line.startsWith('data: ')) {
+                        const currentEvent = sseEventRef.current;
+                        try {
+                            const data = JSON.parse(line.slice(6));
+                            if (currentEvent === 'progress') {
+                                setLiveProgress({
+                                    tested: data.tested || 0,
+                                    total: data.total || 0,
+                                    message: data.message || '',
+                                    matchCount: data.matchCount || 0,
+                                    phase: data.phase,
+                                });
+                            } else if (currentEvent === 'result') {
+                                streamedResults += 1;
+                                resultsCountRef.current = streamedResults;
+                                setResults(prev => [...prev, data]);
+                            } else if (currentEvent === 'complete') {
+                                finalStats = data.stats || null;
+                                setStats(data.stats || null);
+                                if (Array.isArray(data.results) && data.results.length > 0) {
+                                    setResults(data.results);
+                                    resultsCountRef.current = data.results.length;
+                                }
+                            } else if (currentEvent === 'error') {
+                                toast.error(data.error || 'Intruder attack failed');
+                            }
+                        } catch { /* ignore malformed event */ }
+                        sseEventRef.current = '';
+                    }
+                }
+            };
 
-            if (tableRef.current && data.results?.length > 0) {
+            if (responseContentType.includes('text/event-stream')) {
+                const reader = response.body?.getReader();
+                if (!reader) throw new Error('No readable response stream');
+
+                const decoder = new TextDecoder();
+                let buffer = '';
+
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (value) buffer += decoder.decode(value, { stream: !done });
+
+                    const lines = buffer.split('\n');
+                    buffer = lines.pop() || '';
+                    if (lines.length > 0) processSSELines(lines);
+
+                    if (done) {
+                        if (buffer.trim()) processSSELines(buffer.split('\n'));
+                        break;
+                    }
+                }
+            } else {
+                const data = await response.json();
+                if (data.error) throw new Error(data.error);
+                finalStats = data.stats || null;
+                setResults(data.results || []);
+                setStats(data.stats || null);
+                resultsCountRef.current = data.results?.length || 0;
+            }
+
+            if (tableRef.current && resultsCountRef.current > 0) {
                 const unAnimatedItems = Array.from(tableRef.current.querySelectorAll('.intruder-result-item:not([data-animated="true"])'));
                 if (unAnimatedItems.length > 0) {
                     gsap.to(unAnimatedItems, {
@@ -250,13 +332,25 @@ export function IntruderPanel() {
                 }
             }
 
-            const s = data.stats;
-            if (s?.highConfidenceCount > 0) {
+            const s = finalStats;
+            if (s?.findingCounts?.['login-success']) {
+                toast.success(`🎯 Valid credential found — ${s.findingCounts['login-success']} successful login(s)!`);
+            } else if (s?.findingCounts?.['mfa-required']) {
+                toast.success(`🔐 Credential accepted — MFA challenge detected!`);
+            } else if (s?.findingCounts?.['password-change-required']) {
+                toast.warning(`🔑 Credential accepted — password change required`);
+            } else if (s?.highConfidenceCount > 0) {
                 toast.success(`🎯 ${s.highConfidenceCount} HIGH confidence match(es) found!`);
             } else if (s?.mediumConfidenceCount > 0) {
                 toast.warning(`⚠️ ${s.mediumConfidenceCount} MEDIUM confidence match(es) — investigate manually`);
             } else {
-                toast.info(`${data.results?.length || 0} payloads tested — no significant matches`);
+                toast.info(`${resultsCountRef.current} payloads tested — no significant matches`);
+            }
+            if (s?.findingCounts?.['account-locked']) {
+                toast.warning(`🛑 Account lockout detected — attack stopped to avoid further lockout`);
+            }
+            if (s?.truncated) {
+                toast.info(`Payload list was capped at ${s.totalPlanned} requests`);
             }
             if (s?.rateLimitedCount > 0 || s?.wafBlockedCount > 0) {
                 toast.warning(`🛡️ ${s.rateLimitedCount + s.wafBlockedCount} requests blocked by WAF/rate-limit`);
@@ -271,6 +365,7 @@ export function IntruderPanel() {
             console.error('[Intruder]', err);
         } finally {
             setIsRunning(false);
+            setLiveProgress(null);
             if (timerRef.current) { clearInterval(timerRef.current); timerRef.current = null; }
         }
     }, [targetUrl, username, password, payloadMode, customPayloads, customPayloads2, comboList, attackMode, httpMethod, contentType, customHeaders, aiPrompt, payloadRules, payloadPrefix, payloadSuffix, delayMs, concurrency, adaptiveThrottle, refreshCsrf, successIndicators, failureIndicators, matchRegex, negativeMatchRegex, responseTimeThreshold]);
@@ -777,7 +872,7 @@ export function IntruderPanel() {
                             </h3>
                             <ul className="space-y-3">
                                 {[
-                                    { title: '3× Baseline Fingerprinting', desc: 'Sends 3 known-bad requests to build a statistical profile. Uses median content-length and standard deviation (σ) to determine normal variance.' },
+                                    { title: 'Baseline Fingerprinting', desc: 'Sends a known-bad login to build a statistical profile (median length, standard deviation, structural hash). Kept to a single request by default to avoid exhausting account lockout budgets.' },
                                     { title: 'Structural HTML Hashing', desc: 'Extracts the HTML tag skeleton (strips all text) and hashes it. Detects page layout changes vs. just content changes.' },
                                     { title: 'N-gram Body Similarity', desc: 'Computes character n-gram Jaccard similarity (0-100%) between response and baseline. Penalizes responses >95% similar.' },
                                     { title: 'Confidence Scoring (0-100)', desc: 'Weighted multi-signal scoring: status divergence (25pts), length deviation (20pts), structural hash (20pts), keywords (15pts), auth elements (10pts), title change (5pts), timing (5pts).' },
@@ -813,6 +908,36 @@ export function IntruderPanel() {
                                     <StatBox label="Elapsed" value={formatTime(elapsedTime)} color="text-orange-400" />
                                 </div>
 
+                                {stats.findingCounts && (stats.findingCounts['login-success'] || stats.findingCounts['mfa-required'] || stats.findingCounts['password-change-required'] || stats.findingCounts['account-locked'] || stats.findingCounts['username-enumeration']) ? (
+                                    <div className="flex flex-wrap items-center gap-1.5 px-1">
+                                        {stats.findingCounts['login-success'] > 0 && (
+                                            <span className="px-2 py-0.5 rounded text-[9px] font-bold border bg-green-500/15 text-green-300 border-green-500/30">
+                                                LOGIN SUCCESS × {stats.findingCounts['login-success']}
+                                            </span>
+                                        )}
+                                        {stats.findingCounts['mfa-required'] > 0 && (
+                                            <span className="px-2 py-0.5 rounded text-[9px] font-bold border bg-cyan-500/15 text-cyan-300 border-cyan-500/30">
+                                                MFA REQUIRED × {stats.findingCounts['mfa-required']}
+                                            </span>
+                                        )}
+                                        {stats.findingCounts['password-change-required'] > 0 && (
+                                            <span className="px-2 py-0.5 rounded text-[9px] font-bold border bg-amber-500/15 text-amber-300 border-amber-500/30">
+                                                PASSWORD CHANGE × {stats.findingCounts['password-change-required']}
+                                            </span>
+                                        )}
+                                        {stats.findingCounts['account-locked'] > 0 && (
+                                            <span className="px-2 py-0.5 rounded text-[9px] font-bold border bg-red-500/15 text-red-300 border-red-500/30">
+                                                ACCOUNT LOCKED × {stats.findingCounts['account-locked']}
+                                            </span>
+                                        )}
+                                        {stats.findingCounts['username-enumeration'] > 0 && (
+                                            <span className="px-2 py-0.5 rounded text-[9px] font-bold border bg-purple-500/15 text-purple-300 border-purple-500/30">
+                                                USER ENUMERATION × {stats.findingCounts['username-enumeration']}
+                                            </span>
+                                        )}
+                                    </div>
+                                ) : null}
+
                                 {stats.adaptiveThrottleActivated && (
                                     <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-yellow-500/5 border border-yellow-500/20 mx-1">
                                         <AlertTriangle className="w-3.5 h-3.5 text-yellow-400" />
@@ -845,6 +970,22 @@ export function IntruderPanel() {
                                                 )}>{s === 'default' ? 'Order' : s.charAt(0).toUpperCase() + s.slice(1)}</button>
                                         ))}
                                     </div>
+                                </div>
+                            </div>
+                        )}
+
+                        {/* Live progress while results stream in */}
+                        {isRunning && liveProgress && liveProgress.total > 0 && (
+                            <div className="shrink-0 mb-2 px-1">
+                                <div className="flex items-center justify-between text-[9px] font-mono text-muted-foreground mb-1">
+                                    <span className="truncate">{liveProgress.message}</span>
+                                    <span className="shrink-0 ml-2">{liveProgress.tested}/{liveProgress.total} · {liveProgress.matchCount} match(es)</span>
+                                </div>
+                                <div className="h-1 rounded-full bg-muted/30 overflow-hidden">
+                                    <div
+                                        className="h-full bg-gradient-to-r from-orange-500 to-amber-400 transition-all duration-300"
+                                        style={{ width: `${Math.min(100, Math.round((liveProgress.tested / liveProgress.total) * 100))}%` }}
+                                    />
                                 </div>
                             </div>
                         )}
@@ -886,7 +1027,22 @@ export function IntruderPanel() {
                                         </div>
                                     </div>
                                     <p className="text-sm font-bold text-foreground tracking-wide mb-1">Executing Intruder Attack...</p>
-                                    <p className="text-[10px] text-muted-foreground uppercase tracking-widest">Establishing 3× statistical baselines</p>
+                                    <p className="text-[10px] text-muted-foreground uppercase tracking-widest">
+                                        {liveProgress?.message || 'Building baseline fingerprint'}
+                                    </p>
+                                    {liveProgress && liveProgress.total > 0 && (
+                                        <div className="mt-4 w-56">
+                                            <div className="h-1.5 rounded-full bg-muted/30 overflow-hidden">
+                                                <div
+                                                    className="h-full bg-gradient-to-r from-orange-500 to-amber-400 transition-all duration-300"
+                                                    style={{ width: `${Math.min(100, Math.round((liveProgress.tested / liveProgress.total) * 100))}%` }}
+                                                />
+                                            </div>
+                                            <div className="mt-1.5 text-[9px] font-mono text-muted-foreground text-center">
+                                                {liveProgress.tested}/{liveProgress.total} · {liveProgress.matchCount} match(es)
+                                            </div>
+                                        </div>
+                                    )}
                                 </div>
                             )}
 
@@ -931,11 +1087,23 @@ function IntruderResultRow({
 }) {
     const lenDiff = baseline ? result.contentLength - baseline.contentLength : 0;
 
+    const findingBadge: Record<string, { label: string; cls: string }> = {
+        'login-success': { label: 'LOGIN OK', cls: 'bg-green-500/20 text-green-300 border-green-500/40' },
+        'mfa-required': { label: 'MFA', cls: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40' },
+        'password-change-required': { label: 'PWD CHANGE', cls: 'bg-amber-500/20 text-amber-300 border-amber-500/40' },
+        'account-locked': { label: 'LOCKED', cls: 'bg-red-500/20 text-red-300 border-red-500/40' },
+        'username-enumeration': { label: 'ENUM', cls: 'bg-purple-500/20 text-purple-300 border-purple-500/40' },
+    };
+    const badge = result.findingType ? findingBadge[result.findingType] : undefined;
+
     const rowBorder = result.isRateLimited || result.isWafBlocked
         ? "border-yellow-500/20 bg-yellow-500/[0.02]"
-        : result.confidenceLevel === 'HIGH' ? "border-green-500/30 bg-green-500/[0.03]"
-            : result.confidenceLevel === 'MEDIUM' ? "border-yellow-500/20 bg-yellow-500/[0.02]"
-                : "border-border/20";
+        : result.findingType === 'login-success' ? "border-green-500/40 bg-green-500/[0.05]"
+            : result.findingType === 'mfa-required' ? "border-cyan-500/30 bg-cyan-500/[0.04]"
+                : result.findingType === 'account-locked' ? "border-red-500/30 bg-red-500/[0.04]"
+                    : result.confidenceLevel === 'HIGH' ? "border-green-500/30 bg-green-500/[0.03]"
+                        : result.confidenceLevel === 'MEDIUM' ? "border-yellow-500/20 bg-yellow-500/[0.02]"
+                            : "border-border/20";
 
     // Safe redirect path extraction
     let redirectPath = '';
@@ -957,6 +1125,12 @@ function IntruderResultRow({
                     <span title={`WAF: ${result.wafName}`}><Shield className="w-4 h-4 text-red-400 shrink-0" /></span>
                 ) : (
                     <ConfidenceBadge level={result.confidenceLevel} score={result.confidence} />
+                )}
+
+                {badge && (
+                    <span className={cn("px-1.5 py-0.5 rounded text-[8px] font-bold uppercase border shrink-0", badge.cls)}>
+                        {badge.label}
+                    </span>
                 )}
 
                 {/* Payload */}
@@ -1043,6 +1217,36 @@ function IntruderResultRow({
                         </div>
                     )}
 
+                    {/* Finding classification */}
+                    {result.findingType && result.findingType !== 'none' && (
+                        <div className="flex items-center gap-2 px-2 py-1.5 rounded bg-primary/5 border border-primary/15">
+                            <Target className="w-3 h-3 text-primary" />
+                            <span className="text-[10px] text-primary font-semibold uppercase tracking-wide">
+                                {result.findingType.replace(/-/g, ' ')}
+                            </span>
+                            {result.authState && (
+                                <span className="text-[9px] text-muted-foreground font-mono">({result.authState})</span>
+                            )}
+                        </div>
+                    )}
+
+                    {result.retryAfter !== undefined && (
+                        <div className="flex items-center gap-2">
+                            <span className="text-[10px] text-muted-foreground shrink-0">Retry-After:</span>
+                            <span className="text-[10px] font-mono text-orange-400">{result.retryAfter}s</span>
+                        </div>
+                    )}
+
+                    {/* Request that produced this result */}
+                    {result.requestMethod && result.requestUrl && (
+                        <div className="flex items-start gap-2">
+                            <span className="text-[10px] text-muted-foreground shrink-0">Request:</span>
+                            <code className="text-[9px] text-foreground/80 font-mono break-all">
+                                {result.requestMethod} {result.requestUrl}
+                            </code>
+                        </div>
+                    )}
+
                     {/* Response title */}
                     {result.responseTitle && (
                         <div className="flex items-center gap-2">
@@ -1110,6 +1314,15 @@ function IntruderResultRow({
                             <Copy className="w-2.5 h-2.5" />
                             Copy Response
                         </button>
+                        {result.curlCommand && (
+                            <button
+                                onClick={() => { navigator.clipboard.writeText(result.curlCommand || ''); toast.success('cURL command copied'); }}
+                                className="flex items-center gap-1 px-2 py-1 rounded text-[9px] text-primary hover:text-primary/80 bg-primary/10 hover:bg-primary/15 border border-primary/20 transition-colors"
+                            >
+                                <Copy className="w-2.5 h-2.5" />
+                                Copy cURL
+                            </button>
+                        )}
                     </div>
                 </div>
             )}

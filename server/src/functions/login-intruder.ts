@@ -1,15 +1,28 @@
 import { createHash } from 'crypto';
 import * as http from 'http';
 import * as https from 'https';
+import { callAI } from '../ai-provider.js';
 
 const corsHeaders = {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Headers': 'authorization, content-type',
 };
 
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+
 // ──────────────────────────────────────────
 // TYPES
 // ──────────────────────────────────────────
+type FindingType =
+    | 'login-success'
+    | 'mfa-required'
+    | 'password-change-required'
+    | 'account-locked'
+    | 'username-enumeration'
+    | 'none';
+
+type AuthState = 'authenticated' | 'mfa' | 'password-change' | 'locked' | 'invalid' | 'unknown';
+
 interface IntruderResult {
     payload: string;
     payload2?: string;
@@ -19,8 +32,10 @@ interface IntruderResult {
     responseTime: number;
     redirectUrl?: string;
     match: boolean;
-    confidence: number; // 0-100 confidence score
+    confidence: number;
     confidenceLevel: 'HIGH' | 'MEDIUM' | 'LOW' | 'NONE';
+    findingType: FindingType;
+    authState: AuthState;
     matchReason: string;
     matchSignals: string[];
     responseSnippet: string;
@@ -30,15 +45,24 @@ interface IntruderResult {
     wafName?: string;
     grepExtracts?: Record<string, string>;
     setCookies?: string[];
+    requestUrl: string;
+    requestMethod: string;
+    requestHeaders?: Record<string, string>;
+    curlCommand?: string;
+    retryAfter?: number;
 }
 
 interface IntruderStats {
     totalTested: number;
+    totalPlanned: number;
+    truncated: boolean;
     matchCount: number;
     highConfidenceCount: number;
     mediumConfidenceCount: number;
+    lowConfidenceCount: number;
     rateLimitedCount: number;
     wafBlockedCount: number;
+    findingCounts: Record<FindingType, number>;
     baseline: {
         status: number;
         contentLength: number;
@@ -53,15 +77,18 @@ interface IntruderStats {
         usernameField: string;
         passwordField: string;
         hasCsrf: boolean;
+        isJsonEndpoint?: boolean;
     };
     wordlistSize: number;
     attackMode: string;
     avgResponseTime: number;
     adaptiveThrottleActivated: boolean;
+    elapsedMs: number;
+    timedOut: boolean;
 }
 
 // ──────────────────────────────────────────
-// PAYLOAD PROCESSING RULES (Burp-level)
+// PAYLOAD PROCESSING RULES
 // ──────────────────────────────────────────
 type PayloadRule = 'none' | 'url-encode' | 'double-url-encode' | 'base64' | 'md5' | 'sha1' | 'sha256'
     | 'uppercase' | 'lowercase' | 'reverse' | 'html-encode' | 'unicode-escape' | 'case-substitution';
@@ -89,10 +116,8 @@ function applyPayloadRules(payload: string, rules: PayloadRule[], prefix = '', s
 }
 
 // ──────────────────────────────────────────
-// AI WORDLIST GENERATION
+// WORDLIST GENERATION
 // ──────────────────────────────────────────
-import { callAI } from '../ai-provider.js';
-
 async function generateSmartWordlist(target: string, username: string, mode: 'passwords' | 'usernames', aiPrompt?: string): Promise<string[]> {
     const domain = target.split('.')[0];
     const year = new Date().getFullYear();
@@ -104,8 +129,8 @@ async function generateSmartWordlist(target: string, username: string, mode: 'pa
                 messages: [
                     {
                         role: 'system',
-                        content: `You are an expert penetration testing AI. Generate a maximum of 50 ${mode} for brute-forcing against ${target}. 
-The user provided the following instructions/context: "${aiPrompt}". 
+                        content: `You are an expert penetration testing AI. Generate a maximum of 50 ${mode} for brute-forcing against ${target}.
+The user provided the following instructions/context: "${aiPrompt}".
 Return ONLY a raw list of passwords/usernames separated by newlines, with no markdown, no quotes, no numbers formatting, and no extra text.`
                     }
                 ]
@@ -117,10 +142,8 @@ Return ONLY a raw list of passwords/usernames separated by newlines, with no mar
             }
         } catch (aiError) {
             console.warn('[Intruder] AI wordlist generation failed, using static list:', aiError instanceof Error ? aiError.message : 'unknown');
-            // Fall through to static wordlist
         }
     }
-
 
     if (mode === 'usernames') {
         return [
@@ -128,16 +151,12 @@ Return ONLY a raw list of passwords/usernames separated by newlines, with no mar
             'webmaster', 'manager', 'support', 'operator', 'superadmin', 'sysadmin',
             'admin1', 'admin123', 'adminadmin', 'demo', 'master', 'backup',
             'service', 'system', 'staff', 'moderator', 'editor', 'owner',
-            // Target-based
             domain, `admin@${target}`, `info@${target}`, `root@${target}`,
         ].filter(Boolean);
     }
 
-    // Password list — context-aware
     const years = [year, year - 1, year - 2];
-
     const base = [
-        // Most common passwords (RockYou + SecLists top)
         'password', '123456', '12345678', '123456789', '1234567890',
         'admin', 'admin123', 'admin1234', 'password1', 'password123',
         'letmein', 'welcome', 'monkey', 'dragon', 'master',
@@ -150,13 +169,10 @@ Return ONLY a raw list of passwords/usernames separated by newlines, with no mar
         'changeme', 'changeme1', 'default', 'secret',
         'guest', 'guest123', 'temp', 'temp123',
         'pass', 'pass123', 'pass1234', 'passwd',
-        // Industry-level common combinations
         'qwe123', 'asd123', 'zxc123', 'wsx123', 'Admin12345',
-        'Password123!', 'Welcome@123', 'Spring2023', 'Fall2023',
-        'Summer2023', 'Winter2023', 'Spring2024', 'Fall2024',
+        'Password123!', 'Welcome@123',
     ];
 
-    // Year-based
     for (const y of years) {
         base.push(
             `${domain}${y}`, `${domain}@${y}`, `${domain}${y}!`,
@@ -166,7 +182,6 @@ Return ONLY a raw list of passwords/usernames separated by newlines, with no mar
         );
     }
 
-    // Username-based derivations
     if (username) {
         base.push(
             username, `${username}123`, `${username}1234`, `${username}!`,
@@ -175,7 +190,6 @@ Return ONLY a raw list of passwords/usernames separated by newlines, with no mar
         );
     }
 
-    // Domain-specific
     base.push(
         domain, `${domain}123`, `${domain}1234`, `${domain}!`,
         `${domain}@123`, `${domain}#1`, `${domain}admin`,
@@ -187,16 +201,30 @@ Return ONLY a raw list of passwords/usernames separated by newlines, with no mar
 }
 
 // ──────────────────────────────────────────
-// RAW HTTP CLIENT (Native http/https — no fetch)
-// Full control over redirects, cookies, status codes
+// RAW HTTP CLIENT
+// http/https gives exact control over cookies, redirects and raw statuses.
+// Every request chain gets its own cookie jar snapshot, so concurrent
+// requests can never corrupt each other's session state.
 // ──────────────────────────────────────────
 interface RawResponse {
     status: number;
-    headers: Record<string, string | string[]>;
+    headers: Record<string, string>;
     body: string;
     location?: string;
     setCookies: string[];
     responseTime: number;
+    finalUrl: string;
+}
+
+interface RawRequestOptions {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string;
+    cookies?: string;
+    timeoutMs?: number;
+    followRedirects?: boolean;
+    maxRedirects?: number;
+    deadlineAt?: number;
 }
 
 const USER_AGENTS = [
@@ -215,189 +243,209 @@ function spoofIP(): string {
     return `${Math.floor(Math.random() * 224) + 1}.${Math.floor(Math.random() * 255)}.${Math.floor(Math.random() * 255)}.${Math.floor(Math.random() * 254) + 1}`;
 }
 
-async function rawRequest(
-    urlStr: string,
-    opts: {
-        method?: string;
-        headers?: Record<string, string>;
-        body?: string;
-        cookies?: string;
-        timeoutMs?: number;
-        followRedirects?: boolean;
-        maxRedirects?: number;
-    } = {}
-): Promise<RawResponse | null> {
-    const method = opts.method || 'GET';
-    const timeoutMs = opts.timeoutMs || 15000;
-    const followRedirects = opts.followRedirects ?? false;
-    const maxRedirects = opts.maxRedirects || 5;
-
-    let currentUrl = urlStr;
-    let redirectCount = 0;
-    let allSetCookies: string[] = [];
-
-    while (true) {
-        const result = await _singleRequest(currentUrl, method, opts.headers || {}, opts.body, opts.cookies, timeoutMs);
-        if (!result) return null;
-
-        // Collect cookies from every hop
-        allSetCookies = allSetCookies.concat(result.setCookies);
-
-        // Handle redirects manually
-        if (followRedirects && [301, 302, 303, 307, 308].includes(result.status) && result.location) {
-            redirectCount++;
-            if (redirectCount > maxRedirects) break;
-
-            // Resolve relative redirect URLs
-            try {
-                const base = new URL(currentUrl);
-                currentUrl = new URL(result.location, base).href;
-            } catch {
-                break;
-            }
-            continue;
-        }
-
-        result.setCookies = allSetCookies;
-        return result;
+function normalizeHeaders(raw: http.IncomingHttpHeaders): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const [key, value] of Object.entries(raw)) {
+        if (value === undefined) continue;
+        out[key.toLowerCase()] = Array.isArray(value) ? value.join(', ') : String(value);
     }
-
-    return null;
+    return out;
 }
 
-function _singleRequest(
+function parseCookieHeader(value: string | undefined): Map<string, string> {
+    const jar = new Map<string, string>();
+    if (!value) return jar;
+    for (const part of value.split(';')) {
+        const eq = part.indexOf('=');
+        if (eq <= 0) continue;
+        const name = part.slice(0, eq).trim();
+        if (name) jar.set(name, part.slice(eq + 1).trim());
+    }
+    return jar;
+}
+
+function setCookiesToJar(jar: Map<string, string>, setCookies: string[]): void {
+    for (const header of setCookies) {
+        const first = header.split(';')[0];
+        const eq = first.indexOf('=');
+        if (eq <= 0) continue;
+        const name = first.slice(0, eq).trim();
+        const value = first.slice(eq + 1).trim();
+        if (name) jar.set(name, value);
+    }
+}
+
+function jarToHeader(jar: Map<string, string>): string {
+    return Array.from(jar.entries()).map(([name, value]) => `${name}=${value}`).join('; ');
+}
+
+function singleRequest(
     urlStr: string,
     method: string,
     headers: Record<string, string>,
     body: string | undefined,
-    cookies: string | undefined,
-    timeoutMs: number
+    cookieHeader: string | undefined,
+    timeoutMs: number,
 ): Promise<RawResponse | null> {
     return new Promise((resolve) => {
-        const start = Date.now();
-        let isDone = false;
+        const startedAt = Date.now();
+        let settled = false;
 
         const done = (result: RawResponse | null) => {
-            if (isDone) return;
-            isDone = true;
+            if (settled) return;
+            settled = true;
             resolve(result);
         };
 
+        let parsed: URL;
         try {
-            const parsed = new URL(urlStr);
-            const isHttps = parsed.protocol === 'https:';
-            const lib = isHttps ? https : http;
+            parsed = new URL(urlStr);
+        } catch {
+            return done(null);
+        }
 
-            const reqHeaders: Record<string, string> = {
-                'User-Agent': randomUA(),
-                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-                'Accept-Language': 'en-US,en;q=0.9',
-                'Accept-Encoding': 'identity',
-                'Connection': 'close',
-                ...headers,
-            };
+        const isHttps = parsed.protocol === 'https:';
+        const lib = isHttps ? https : http;
 
-            // IP spoofing headers for rate-limit evasion
+        const reqHeaders: Record<string, string> = {
+            'User-Agent': randomUA(),
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+            'Accept-Language': 'en-US,en;q=0.9',
+            'Accept-Encoding': 'identity',
+            'Connection': 'close',
+            ...headers,
+        };
+
+        if (!Object.keys(reqHeaders).some(key => key.toLowerCase() === 'x-forwarded-for')) {
             const fakeIP = spoofIP();
             reqHeaders['X-Forwarded-For'] = fakeIP;
             reqHeaders['X-Real-IP'] = fakeIP;
-            reqHeaders['True-Client-IP'] = fakeIP;
+        }
 
-            if (cookies) {
-                reqHeaders['Cookie'] = cookies;
-            }
+        if (cookieHeader) reqHeaders['Cookie'] = cookieHeader;
+        if (body !== undefined && !Object.keys(reqHeaders).some(key => key.toLowerCase() === 'content-length')) {
+            reqHeaders['Content-Length'] = Buffer.byteLength(body).toString();
+        }
 
-            if (body) {
-                reqHeaders['Content-Length'] = Buffer.byteLength(body).toString();
-            }
-
-            const options: any = {
+        let req: http.ClientRequest;
+        try {
+            req = lib.request({
                 hostname: parsed.hostname,
                 port: parsed.port || (isHttps ? 443 : 80),
-                path: parsed.pathname + parsed.search,
+                path: `${parsed.pathname}${parsed.search}`,
                 method,
                 headers: reqHeaders,
                 rejectUnauthorized: false,
+                servername: isHttps ? parsed.hostname : undefined,
                 timeout: timeoutMs,
-            };
-
-            const req = lib.request(options, (res: http.IncomingMessage) => {
+            } as https.RequestOptions, (res: http.IncomingMessage) => {
                 const chunks: Buffer[] = [];
-                let totalLen = 0;
-                res.on('data', (chunk: Buffer) => {
-                    chunks.push(chunk);
-                    totalLen += chunk.length;
-                    if (totalLen > 2 * 1024 * 1024) res.destroy(); // 2MB limit
-                });
-                res.on('end', () => {
-                    const bodyText = Buffer.concat(chunks).toString('utf8');
+                let total = 0;
 
-                    // Extract Set-Cookie headers
+                res.on('data', (chunk: Buffer) => {
+                    total += chunk.length;
+                    if (total > MAX_BODY_BYTES) {
+                        res.destroy();
+                        return;
+                    }
+                    chunks.push(chunk);
+                });
+
+                res.on('end', () => {
                     const rawCookies = res.headers['set-cookie'] || [];
                     const setCookies = Array.isArray(rawCookies) ? rawCookies : [rawCookies];
-
-                    // Extract location header
-                    const location = res.headers.location as string | undefined;
-
+                    const normalized = normalizeHeaders(res.headers);
                     done({
                         status: res.statusCode || 500,
-                        headers: res.headers as Record<string, string | string[]>,
-                        body: bodyText,
-                        location,
+                        headers: normalized,
+                        body: Buffer.concat(chunks).toString('utf8'),
+                        location: normalized['location'],
                         setCookies,
-                        responseTime: Date.now() - start,
+                        responseTime: Date.now() - startedAt,
+                        finalUrl: urlStr,
                     });
                 });
+
                 res.on('error', () => done(null));
             });
 
-            const timer = setTimeout(() => {
+            req.on('error', () => done(null));
+            req.on('timeout', () => {
                 req.destroy();
                 done(null);
-            }, timeoutMs);
-
-            req.on('error', () => {
-                clearTimeout(timer);
-                done(null);
             });
-            req.on('close', () => clearTimeout(timer));
 
-            if (body) {
-                req.write(body);
-            }
+            if (body !== undefined) req.write(body);
             req.end();
-        } catch (e) {
+        } catch {
             done(null);
         }
     });
 }
 
-// ──────────────────────────────────────────
-// COOKIE JAR
-// ──────────────────────────────────────────
-class CookieJar {
-    private cookies: Map<string, string> = new Map();
+async function rawRequest(urlStr: string, opts: RawRequestOptions = {}): Promise<RawResponse | null> {
+    let method = (opts.method || 'GET').toUpperCase();
+    let body = opts.body;
+    const jar = parseCookieHeader(opts.cookies);
+    const maxRedirects = opts.maxRedirects ?? 5;
+    const followRedirects = opts.followRedirects ?? false;
+    const timeoutMs = opts.timeoutMs ?? 15000;
+    const allSetCookies: string[] = [];
 
-    update(setCookieHeaders: string[]): void {
-        for (const header of setCookieHeaders) {
-            const parts = header.split(';')[0]; // Get name=value part
-            const eqIdx = parts.indexOf('=');
-            if (eqIdx > 0) {
-                const name = parts.substring(0, eqIdx).trim();
-                const value = parts.substring(eqIdx + 1).trim();
-                this.cookies.set(name, value);
+    let currentUrl = urlStr;
+    let redirects = 0;
+    let totalTime = 0;
+
+    while (true) {
+        if (opts.deadlineAt && Date.now() >= opts.deadlineAt) return null;
+
+        const remaining = opts.deadlineAt
+            ? Math.min(timeoutMs, opts.deadlineAt - Date.now())
+            : timeoutMs;
+        if (remaining <= 100) return null;
+
+        const cookieHeader = jar.size > 0 ? jarToHeader(jar) : undefined;
+        const result = await singleRequest(currentUrl, method, opts.headers || {}, body, cookieHeader, remaining);
+        if (!result) return null;
+
+        totalTime += result.responseTime;
+        allSetCookies.push(...result.setCookies);
+        setCookiesToJar(jar, result.setCookies);
+
+        const isRedirect = [301, 302, 303, 307, 308].includes(result.status) && !!result.location;
+        if (!followRedirects || !isRedirect || redirects >= maxRedirects) {
+            result.setCookies = allSetCookies;
+            result.responseTime = totalTime;
+            result.finalUrl = currentUrl;
+            return result;
+        }
+
+        redirects++;
+        let nextUrl: string;
+        try {
+            nextUrl = new URL(result.location as string, currentUrl).href;
+        } catch {
+            result.setCookies = allSetCookies;
+            result.responseTime = totalTime;
+            result.finalUrl = currentUrl;
+            return result;
+        }
+
+        // Browser semantics: 303 always switches to GET. 301/302 also switch
+        // non-GET requests to GET, which is what real login flows do.
+        if (result.status === 303 || ((result.status === 301 || result.status === 302) && method !== 'GET' && method !== 'HEAD')) {
+            method = 'GET';
+            body = undefined;
+            if (opts.headers) {
+                const filtered: Record<string, string> = {};
+                for (const [key, value] of Object.entries(opts.headers)) {
+                    if (!['content-type', 'content-length'].includes(key.toLowerCase())) filtered[key] = value;
+                }
+                opts.headers = filtered;
             }
         }
-    }
 
-    toString(): string {
-        return Array.from(this.cookies.entries())
-            .map(([name, value]) => `${name}=${value}`)
-            .join('; ');
-    }
-
-    isEmpty(): boolean {
-        return this.cookies.size === 0;
+        currentUrl = nextUrl;
     }
 }
 
@@ -413,80 +461,160 @@ interface FormInfo {
     csrfValue?: string;
     extraFields: Record<string, string>;
     isJsonEndpoint: boolean;
+    pageUrl: string;
 }
 
-function detectLoginForm(html: string, baseUrl: string): FormInfo | null {
-    // Find password field name
-    const pwdMatch = html.match(/name=["']([^"']*(?:pass|pwd|password|senha|contraseña)[^"']*)["']/i);
-    const passwordField = pwdMatch?.[1] || 'password';
+function parseAttributes(tag: string): Record<string, string> {
+    const attrs: Record<string, string> = {};
+    const re = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(tag)) !== null) {
+        attrs[m[1].toLowerCase()] = m[2] ?? m[3] ?? m[4] ?? '';
+    }
+    return attrs;
+}
 
-    // Find username field
-    const userPatterns = [
-        /name=["']([^"']*(?:user|login|email|account|name|username|uname|usr)[^"']*)["']/i,
-        /name=["'](j_username|log|user_login|identity|credential)["']/i,
-    ];
-    let usernameField = 'username';
-    for (const pat of userPatterns) {
-        const m = html.match(pat);
-        if (m) { usernameField = m[1]; break; }
+function extractForms(html: string): Array<{ attrs: Record<string, string>; inner: string }> {
+    const forms: Array<{ attrs: Record<string, string>; inner: string }> = [];
+    const re = /<form\b([^>]*)>([\s\S]*?)<\/form>/gi;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(html)) !== null) {
+        forms.push({ attrs: parseAttributes(`<form ${m[1]}>`), inner: m[2] });
+    }
+    return forms;
+}
+
+const CSRF_FIELD_NAMES = [
+    'csrf_token', 'csrf-token', 'csrfmiddlewaretoken', '_csrf', '_csrf_token', '_token',
+    'authenticity_token', '__requestverificationtoken', 'security_token', 'xsrf_token',
+    'csrf', 'token', 'nonce', 'requestverificationtoken',
+];
+
+const USERNAME_FIELD_RE = /(user|login|email|account|uname|usr|identity|credential|j_username|log)/i;
+const PASSWORD_FIELD_RE = /(pass|pwd|password|senha|contrase|passwd)/i;
+
+function findInputs(formHtml: string): Array<Record<string, string>> {
+    const inputs: Array<Record<string, string>> = [];
+    const re = /<input\b[^>]*>/gi;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(formHtml)) !== null) {
+        inputs.push(parseAttributes(m[0]));
+    }
+    return inputs;
+}
+
+function detectLoginForm(html: string, pageUrl: string): FormInfo | null {
+    const forms = extractForms(html);
+    const passwordForm = forms.find(form => /type\s*=\s*["']?password/i.test(form.inner)) || null;
+    const scope = passwordForm ? passwordForm.inner : html;
+    const inputs = findInputs(scope);
+
+    const passwordInput = inputs.find(input => (input.type || '').toLowerCase() === 'password')
+        || inputs.find(input => PASSWORD_FIELD_RE.test(input.name || ''));
+    const passwordField = passwordInput?.name || 'password';
+
+    const usernameInput = inputs.find(input =>
+        (input.type || '').toLowerCase() !== 'password' &&
+        (input.type || '').toLowerCase() !== 'hidden' &&
+        USERNAME_FIELD_RE.test(input.name || ''));
+    const usernameField = usernameInput?.name || 'username';
+
+    // Resolve the action against the page URL, NOT the origin. This matters on
+    // nested login pages such as /portal/auth/login where a relative action
+    // like "authenticate" must resolve to /portal/auth/authenticate.
+    const rawAction = passwordForm?.attrs.action || '';
+    let action = pageUrl;
+    try {
+        action = rawAction ? new URL(rawAction, pageUrl).href : pageUrl;
+    } catch {
+        action = pageUrl;
     }
 
-    // Find form action
-    const formMatch = html.match(/<form[^>]*action=["']([^"']*)["'][^>]*>/i);
-    let action = formMatch?.[1] || '';
-    if (action && !action.startsWith('http')) {
-        action = action.startsWith('/') ? `${baseUrl}${action}` : `${baseUrl}/${action}`;
-    }
-    if (!action) action = baseUrl;
+    const method = (passwordForm?.attrs.method || 'POST').toUpperCase();
 
-    // Find form method
-    const methodMatch = html.match(/<form[^>]*method=["']([^"']*)["']/i);
-    const method = methodMatch?.[1]?.toUpperCase() || 'POST';
-
-    // CSRF token
+    // CSRF token: look in the chosen form first, then the whole page, then meta tags.
     let csrfField: string | undefined;
     let csrfValue: string | undefined;
-    const csrfPatterns = [
-        /name=["'](csrf[_-]?token|_token|csrfmiddlewaretoken|authenticity_token|__RequestVerificationToken|_csrf|security_token)["'][^>]*value=["']([^"']*)["']/i,
-        /value=["']([^"']*)["'][^>]*name=["'](csrf[_-]?token|_token|csrfmiddlewaretoken|authenticity_token)["']/i,
+
+    const candidateTags = [
+        ...inputs.filter(input => (input.type || '').toLowerCase() === 'hidden'),
+        ...findInputs(html).filter(input => (input.type || '').toLowerCase() === 'hidden'),
     ];
-    for (const pat of csrfPatterns) {
-        const m = html.match(pat);
-        if (m) {
-            if (m[1].length < m[2].length) {
-                csrfField = m[1]; csrfValue = m[2];
-            } else {
-                csrfField = m[2]; csrfValue = m[1];
-            }
+
+    for (const input of candidateTags) {
+        const name = input.name || '';
+        if (CSRF_FIELD_NAMES.includes(name.toLowerCase()) && input.value !== undefined) {
+            csrfField = name;
+            csrfValue = input.value;
             break;
         }
     }
 
-    // Extra hidden fields
-    const extraFields: Record<string, string> = {};
-    const hiddenRegex = /<input[^>]*type=["']hidden["'][^>]*name=["']([^"']*)["'][^>]*value=["']([^"']*)["'][^>]*>/gi;
-    let hm;
-    while ((hm = hiddenRegex.exec(html)) !== null) {
-        if (hm[1] !== csrfField && hm[1] !== passwordField && hm[1] !== usernameField) {
-            extraFields[hm[1]] = hm[2];
+    if (!csrfField) {
+        const metaRe = /<meta[^>]+name=["']([^"']*(?:csrf|token)[^"']*)["'][^>]+content=["']([^"']*)["'][^>]*>/i;
+        const metaMatch = html.match(metaRe) || html.match(/<meta[^>]+content=["']([^"']*)["'][^>]+name=["']([^"']*(?:csrf|token)[^"']*)["'][^>]*>/i);
+        if (metaMatch) {
+            const isNameFirst = /name=/i.test(metaMatch[0].slice(0, metaMatch[0].indexOf('content=') + 1));
+            csrfField = isNameFirst ? metaMatch[1] : metaMatch[2];
+            csrfValue = isNameFirst ? metaMatch[2] : metaMatch[1];
         }
     }
 
-    // Detect JSON endpoint
-    const isJsonEndpoint = action.includes('/api/') || action.includes('graphql') || action.includes('.json')
-        || html.includes('application/json') || html.includes('fetch(') || html.includes('axios');
+    // Extra hidden fields (framework state, timestamps, redirect targets, etc.).
+    const extraFields: Record<string, string> = {};
+    for (const input of inputs) {
+        if ((input.type || '').toLowerCase() !== 'hidden') continue;
+        const name = input.name || '';
+        if (!name || input.value === undefined) continue;
+        if (name === csrfField || name === passwordField || name === usernameField) continue;
+        extraFields[name] = input.value;
+    }
 
-    return { action, method, usernameField, passwordField, csrfField, csrfValue, extraFields, isJsonEndpoint };
+    const hint = `${action} ${html.slice(0, 4000)}`.toLowerCase();
+    const isJsonEndpoint =
+        /\/api\/|\/graphql|\.json\b/.test(hint) ||
+        /application\/json/.test(hint) ||
+        /fetch\(|axios\.|\.ajax\(/.test(hint);
+
+    return { action, method, usernameField, passwordField, csrfField, csrfValue, extraFields, isJsonEndpoint, pageUrl };
+}
+
+function extractCsrfToken(html: string, field: string): string | undefined {
+    const escaped = field.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const patterns = [
+        new RegExp(`name=["']${escaped}["'][^>]*value=["']([^"']*)["']`, 'i'),
+        new RegExp(`value=["']([^"']*)["'][^>]*name=["']${escaped}["']`, 'i'),
+    ];
+    for (const pattern of patterns) {
+        const match = html.match(pattern);
+        if (match) return match[1];
+    }
+    return undefined;
+}
+
+function buildRequestBody(fields: Record<string, string>, isJson: boolean): string {
+    return isJson ? JSON.stringify(fields) : new URLSearchParams(fields).toString();
+}
+
+function buildRequestUrl(action: string, method: string, fields: Record<string, string>): string {
+    if (method.toUpperCase() !== 'GET') return action;
+    try {
+        const url = new URL(action);
+        for (const [key, value] of Object.entries(fields)) url.searchParams.set(key, value);
+        return url.href;
+    } catch {
+        return action;
+    }
 }
 
 // ──────────────────────────────────────────
 // WAF DETECTION
 // ──────────────────────────────────────────
 const WAF_FINGERPRINTS = [
-    { name: 'Cloudflare', body: ['cloudflare', 'cf-ray', 'checking your browser'], header: ['cf-ray'] },
+    { name: 'Cloudflare', body: ['cloudflare', 'cf-ray', 'checking your browser', 'attention required'], header: ['cf-ray', 'cf-mitigated'] },
     { name: 'Akamai', body: ['akamai', 'access denied', 'reference #'], header: ['x-akamai-request-id'] },
     { name: 'Imperva', body: ['incapsula', 'imperva', 'incident id'], header: ['x-iinfo'] },
-    { name: 'AWS WAF', body: ['awswaf', 'request blocked'], header: ['x-amzn-requestid'] },
+    { name: 'AWS WAF', body: ['awswaf', 'request blocked'], header: ['x-amzn-waf-action'] },
     { name: 'F5 BIG-IP', body: ['the requested url was rejected', 'request rejected'], header: ['x-wa-info'] },
     { name: 'ModSecurity', body: ['mod_security', 'not acceptable', 'security violation'], header: [] },
     { name: 'Wordfence', body: ['wordfence', 'a potentially unsafe operation'], header: [] },
@@ -495,28 +623,42 @@ const WAF_FINGERPRINTS = [
     { name: 'Barracuda', body: ['barracuda', 'web application firewall'], header: [] },
 ];
 
-function detectWaf(body: string, headers: Record<string, string | string[]>, status: number): { isWaf: boolean; name: string } {
+const WAF_STRONG_BODY = /(attention required|checking your browser|access denied|request blocked|request rejected|not acceptable|security violation|potentially unsafe operation|incident id|ddos-guard|please wait while|web application firewall)/i;
+
+function detectWaf(
+    body: string,
+    headers: Record<string, string>,
+    status: number,
+): { isWaf: boolean; name: string } {
     const lowerBody = body.toLowerCase();
+    const blockingStatus = [401, 403, 406, 429, 502, 503, 520, 521, 522, 523, 524].includes(status);
+    const strongBody = WAF_STRONG_BODY.test(body);
+
     for (const waf of WAF_FINGERPRINTS) {
-        const bodyMatch = waf.body.some(p => lowerBody.includes(p));
-        const headerMatch = waf.header.some(h => headers[h] !== undefined);
-        if (bodyMatch || headerMatch) return { isWaf: true, name: waf.name };
+        const bodyMatch = waf.body.some(pattern => lowerBody.includes(pattern));
+        // Header-only matches are only trustworthy on blocking responses. CDNs
+        // add cf-ray / x-amzn-requestid to every successful response, and a 200
+        // login page can legitimately mention "Cloudflare".
+        const headerMatch = blockingStatus && waf.header.some(header => headers[header] !== undefined);
+        if (headerMatch) return { isWaf: true, name: waf.name };
+        if (bodyMatch && (blockingStatus || strongBody)) return { isWaf: true, name: waf.name };
     }
-    // Generic WAF detection
-    if ((status === 403 || status === 429 || status === 406) &&
-        (lowerBody.includes('blocked') || lowerBody.includes('denied') || lowerBody.includes('security'))) {
+
+    if (blockingStatus &&
+        (lowerBody.includes('request blocked') ||
+            lowerBody.includes('access denied') ||
+            lowerBody.includes('security violation') ||
+            lowerBody.includes('captcha'))) {
         return { isWaf: true, name: 'Generic WAF' };
     }
+
     return { isWaf: false, name: '' };
 }
 
 // ──────────────────────────────────────────
-// ADVANCED BODY FINGERPRINTING
+// BODY FINGERPRINTING
 // ──────────────────────────────────────────
-
-/** Extract the HTML tag skeleton (strip all text content, keep structure) */
 function structuralHash(html: string): string {
-    // Extract tag tree: <div><form><input></form></div> etc
     const tags = html.match(/<\/?[a-zA-Z][a-zA-Z0-9]*[^>]*>/g) || [];
     const skeleton = tags.map(t => {
         const match = t.match(/^<\/?([a-zA-Z][a-zA-Z0-9]*)/);
@@ -525,27 +667,20 @@ function structuralHash(html: string): string {
     return createHash('md5').update(skeleton).digest('hex').substring(0, 16);
 }
 
-/** Extract page title */
 function extractTitle(html: string): string {
     const match = html.match(/<title[^>]*>([^<]+)<\/title>/i);
     return match ? match[1].trim() : '';
 }
 
-/** Compute stable content hash — strips only truly dynamic tokens (CSRF, nonces, timestamps) */
 function stableBodyHash(html: string): string {
     let cleaned = html;
-    // Strip CSRF tokens (32-64 char hex/base64 strings in hidden inputs)
-    cleaned = cleaned.replace(/value=["'][a-zA-Z0-9+/=]{32,64}["']/g, 'value="STRIPPED"');
-    // Strip inline nonces
+    cleaned = cleaned.replace(/value=["'][a-zA-Z0-9+/=]{24,64}["']/g, 'value="STRIPPED"');
     cleaned = cleaned.replace(/nonce=["'][^"']*["']/g, 'nonce="STRIPPED"');
-    // Strip Unix timestamps (10-13 digits)
     cleaned = cleaned.replace(/\b\d{10,13}\b/g, 'TS');
-    // Normalize whitespace
     cleaned = cleaned.replace(/\s+/g, ' ');
     return createHash('md5').update(cleaned).digest('hex').substring(0, 16);
 }
 
-/** N-gram character similarity score (0-100) between two strings */
 function ngramSimilarity(a: string, b: string, n: number = 3): number {
     if (!a || !b) return 0;
     const sA = a.substring(0, 5000).toLowerCase().replace(/\s+/g, ' ');
@@ -553,34 +688,236 @@ function ngramSimilarity(a: string, b: string, n: number = 3): number {
 
     const gramsA = new Set<string>();
     const gramsB = new Set<string>();
-
     for (let i = 0; i <= sA.length - n; i++) gramsA.add(sA.substring(i, i + n));
     for (let i = 0; i <= sB.length - n; i++) gramsB.add(sB.substring(i, i + n));
-
     if (gramsA.size === 0 || gramsB.size === 0) return 0;
 
     let intersection = 0;
-    for (const gram of gramsA) {
-        if (gramsB.has(gram)) intersection++;
-    }
-
-    const union = gramsA.size + gramsB.size - intersection;
-    return Math.round((intersection / union) * 100);
+    for (const gram of gramsA) if (gramsB.has(gram)) intersection++;
+    return Math.round((intersection / (gramsA.size + gramsB.size - intersection)) * 100);
 }
 
-/** Detect key elements in response that indicate auth state */
+function visibleText(html: string): string {
+    return html
+        .replace(/<script\b[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<style\b[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<!--[\s\S]*?-->/g, ' ')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
 function detectAuthElements(html: string): { hasLogout: boolean; hasDashboard: boolean; hasErrorDiv: boolean; hasLoginForm: boolean } {
     const lower = html.toLowerCase();
     return {
-        hasLogout: /logout|sign.?out|log.?out/i.test(lower),
-        hasDashboard: /dashboard|control.?panel|admin.?panel|my.?account|profile|welcome/i.test(lower),
-        hasErrorDiv: /class=["'][^"']*error[^"']*["']|class=["'][^"']*alert[^"']*["']|class=["'][^"']*warning[^"']*["']/i.test(lower),
+        hasLogout: /logout|sign.?out|log.?out|退出/.test(lower),
+        hasDashboard: /dashboard|control.?panel|admin.?panel|my.?account|profile|welcome|inbox|settings/.test(lower),
+        hasErrorDiv: /class=["'][^"']*(?:error|alert|warning|invalid)[^"']*["']/i.test(lower),
         hasLoginForm: /type=["']password["']/i.test(lower),
     };
 }
 
 // ──────────────────────────────────────────
-// MULTI-BASELINE STATISTICAL FINGERPRINTING
+// FINDING CLASSIFICATION
+// ──────────────────────────────────────────
+const MFA_PATTERNS = [
+    'verification code', 'two-factor', 'two factor', '2fa', 'authenticator', 'one-time',
+    'one time code', 'otp code', 'enter otp', 'one-time password', 'verify your identity',
+    'security code', 'enter the code', 'multi-factor', 'multifactor', 'mfa required',
+    'confirm your identity',
+];
+
+const PASSWORD_CHANGE_PATTERNS = [
+    'change your password', 'must change your password', 'password expired',
+    'update your password', 'reset your password', 'password has expired',
+    'set a new password', 'create a new password', 'password change required',
+];
+
+const LOCKED_PATTERNS = [
+    'account locked', 'account has been locked', 'account is locked', 'too many attempts',
+    'too many failed', 'temporarily locked', 'locked out', 'try again later',
+    'account temporarily disabled', 'exceeded the maximum',
+];
+
+const USER_NOT_FOUND_PATTERNS = [
+    'user not found', 'username not found', 'no account', 'account not found',
+    'invalid username', 'unknown user', 'user does not exist', 'incorrect username',
+    'unrecognized user', 'user does not exist', 'no user with',
+];
+
+const WRONG_PASSWORD_PATTERNS = [
+    'incorrect password', 'invalid password', 'wrong password', 'password is incorrect',
+    'password incorrect', 'password does not match', 'bad password',
+];
+
+const AUTH_REDIRECT_RE = /(login|signin|sign-in|signout|logout|auth|oauth|sso|error|denied|forbidden|not[-_ ]?found|404|register|signup|mfa|2fa|verify|verification|challenge|consent)/i;
+
+interface Classification {
+    findingType: FindingType;
+    authState: AuthState;
+    scoreDelta: number;
+    signals: string[];
+    strongSuccess: boolean;
+    redirectUrl?: string;
+}
+
+function classifyResponse(
+    status: number,
+    body: string,
+    location: string | undefined,
+    baseline: BaselineProfile,
+): Classification {
+    const text = `${visibleText(body)} ${body}`.toLowerCase();
+    const signals: string[] = [];
+    let scoreDelta = 0;
+    let findingType: FindingType = 'none';
+    let strongSuccess = false;
+    let clientRedirect: string | undefined;
+
+    // Some login endpoints return 200 and redirect with JavaScript or a meta
+    // refresh instead of an HTTP 3xx. Treat those as redirects too.
+    const jsRedirect = body.match(/(?:window\.)?location(?:\.href|\.replace\(|\s*=)\s*["']?([^"'\s)]+)["']?/i)
+        || body.match(/<meta[^>]+http-equiv=["']refresh["'][^>]+content=["'][^"']*url=([^"'\s>]+)["']/i);
+    if (jsRedirect) clientRedirect = jsRedirect[1];
+
+    const baselineHasMfa = MFA_PATTERNS.some(p => baseline.bodyLower.includes(p));
+    const baselineHasLocked = LOCKED_PATTERNS.some(p => baseline.bodyLower.includes(p));
+    const baselineHasUserNotFound = USER_NOT_FOUND_PATTERNS.some(p => baseline.bodyLower.includes(p));
+
+    // ── MFA gate ──
+    const mfaHit = MFA_PATTERNS.find(pattern => text.includes(pattern));
+    if (mfaHit && !baselineHasMfa) {
+        signals.push(`MFA challenge detected: "${mfaHit}"`);
+        scoreDelta += 45;
+        findingType = 'mfa-required';
+    }
+
+    // Redirects to an MFA/verification route are just as telling as page text.
+    if (findingType === 'none' && location &&
+        /(mfa|2fa|two-factor|otp|verify|verification|challenge)/i.test(location) &&
+        location !== baseline.redirectUrl) {
+        signals.push(`Redirected to MFA/verification route: ${location}`);
+        scoreDelta += 40;
+        findingType = 'mfa-required';
+    }
+
+    // ── Forced password change ──
+    const pwChangeHit = PASSWORD_CHANGE_PATTERNS.find(pattern => text.includes(pattern));
+    if (pwChangeHit && !baseline.bodyLower.includes(pwChangeHit)) {
+        signals.push(`Password change required: "${pwChangeHit}"`);
+        scoreDelta += 45;
+        if (findingType === 'none') findingType = 'password-change-required';
+    }
+
+    if (findingType === 'none' && location &&
+        /(change-password|change_password|password-reset|reset-password|update-password|password\/change)/i.test(location) &&
+        location !== baseline.redirectUrl) {
+        signals.push(`Redirected to password-change route: ${location}`);
+        scoreDelta += 40;
+        findingType = 'password-change-required';
+    }
+
+    // ── Lockout ──
+    const lockedHit = LOCKED_PATTERNS.find(pattern => text.includes(pattern));
+    if (lockedHit && !baselineHasLocked) {
+        signals.push(`Account lockout signal: "${lockedHit}"`);
+        if (findingType === 'none') findingType = 'account-locked';
+    }
+
+    // ── Username enumeration ──
+    const userNotFoundHit = USER_NOT_FOUND_PATTERNS.find(pattern => text.includes(pattern));
+    const wrongPasswordHit = WRONG_PASSWORD_PATTERNS.find(pattern => text.includes(pattern));
+    if (userNotFoundHit && !baselineHasUserNotFound) {
+        signals.push(`Distinct "user not found" response: "${userNotFoundHit}" (valid usernames likely produce a different error)`);
+        scoreDelta += 30;
+        if (findingType === 'none') findingType = 'username-enumeration';
+    } else if (wrongPasswordHit && baselineHasUserNotFound) {
+        signals.push(`Password-specific error appeared: "${wrongPasswordHit}" (username exists — enumeration confirmed)`);
+        scoreDelta += 30;
+        if (findingType === 'none') findingType = 'username-enumeration';
+    }
+
+    // ── Successful authentication ──
+    const elements = detectAuthElements(body);
+    const baselineElements = baseline.authElements;
+
+    if (status >= 300 && status < 400 && location) {
+        const locationLower = location.toLowerCase();
+        const redirectedToAuth = AUTH_REDIRECT_RE.test(locationLower);
+        const sameAsBaselineRedirect = baseline.redirectUrl && location === baseline.redirectUrl;
+
+        if (!redirectedToAuth && !sameAsBaselineRedirect) {
+            signals.push(`Redirected away from auth flow: ${location}`);
+            scoreDelta += 35;
+            if (findingType === 'none') findingType = 'login-success';
+            strongSuccess = true;
+        } else if (sameAsBaselineRedirect) {
+            signals.push(`Redirect matches the failed-login baseline: ${location}`);
+            scoreDelta -= 15;
+        } else {
+            signals.push(`Redirected back to an auth page: ${location}`);
+            scoreDelta -= 10;
+        }
+    }
+
+    if (elements.hasLogout && !baselineElements.hasLogout) {
+        signals.push('Logout control appeared');
+        scoreDelta += 30;
+        if (findingType === 'none') findingType = 'login-success';
+        strongSuccess = true;
+    }
+
+    if (elements.hasDashboard && !baselineElements.hasDashboard) {
+        signals.push('Authenticated-area content appeared');
+        scoreDelta += 20;
+        if (findingType === 'none') findingType = 'login-success';
+    }
+
+    // Client-side redirect (200 + JS/meta refresh).
+    if (findingType === 'none' && clientRedirect) {
+        const fixed = clientRedirect.replace(/\\\//g, '/');
+        if (/(mfa|2fa|two-factor|otp|verify|verification|challenge)/i.test(fixed)) {
+            signals.push(`Client-side redirect to MFA/verification: ${fixed}`);
+            scoreDelta += 35;
+            findingType = 'mfa-required';
+        } else if (/(change-password|password-reset|reset-password|update-password)/i.test(fixed)) {
+            signals.push(`Client-side redirect to password change: ${fixed}`);
+            scoreDelta += 35;
+            findingType = 'password-change-required';
+        } else if (!AUTH_REDIRECT_RE.test(fixed) && fixed !== baseline.redirectUrl) {
+            signals.push(`Client-side redirect away from auth flow: ${fixed}`);
+            scoreDelta += 30;
+            findingType = 'login-success';
+            strongSuccess = true;
+        }
+    }
+
+    if (status >= 200 && status < 300 && baselineElements.hasLoginForm && !elements.hasLoginForm && body.length > 200) {
+        signals.push('Login form disappeared from the response');
+        scoreDelta += 20;
+        if (findingType === 'none') findingType = 'login-success';
+    }
+
+    if (baseline.statusCode >= 400 && status >= 200 && status < 300) {
+        signals.push(`Status improved: ${baseline.statusCode} → ${status}`);
+        scoreDelta += 15;
+    }
+
+    let authState: AuthState = 'unknown';
+    if (findingType === 'login-success' && strongSuccess) authState = 'authenticated';
+    else if (findingType === 'login-success') authState = 'authenticated';
+    else if (findingType === 'mfa-required') authState = 'mfa';
+    else if (findingType === 'password-change-required') authState = 'password-change';
+    else if (findingType === 'account-locked') authState = 'locked';
+    else if (status >= 200 && status < 300) authState = 'invalid';
+    else if (status >= 300 && status < 400) authState = 'invalid';
+
+    return { findingType, authState, scoreDelta, signals, strongSuccess, redirectUrl: clientRedirect };
+}
+
+// ──────────────────────────────────────────
+// MATCH ENGINE
 // ──────────────────────────────────────────
 interface BaselineProfile {
     statusCode: number;
@@ -592,6 +929,7 @@ interface BaselineProfile {
     title: string;
     authElements: ReturnType<typeof detectAuthElements>;
     bodies: string[];
+    bodyLower: string;
     redirectUrl?: string;
 }
 
@@ -608,11 +946,28 @@ function computeStdDev(nums: number[]): number {
     return Math.sqrt(variance);
 }
 
-// ──────────────────────────────────────────
-// ADVANCED MATCH ENGINE — Confidence Scoring
-// ──────────────────────────────────────────
+interface MatchComputation {
+    confidence: number;
+    level: 'HIGH' | 'MEDIUM' | 'LOW' | 'NONE';
+    signals: string[];
+    isRateLimited: boolean;
+    isWafBlocked: boolean;
+    wafName: string;
+    grepExtracts: Record<string, string>;
+    findingType: FindingType;
+    authState: AuthState;
+    retryAfter?: number;
+    redirectUrl?: string;
+}
+
 function computeConfidence(
-    res: { status: number; body: string; responseTime: number; location?: string },
+    res: {
+        status: number;
+        body: string;
+        responseTime: number;
+        location?: string;
+        headers: Record<string, string>;
+    },
     baseline: BaselineProfile,
     successIndicators: string[],
     failureIndicators: string[],
@@ -621,175 +976,164 @@ function computeConfidence(
     customMatchRe: RegExp | null,
     customNegativeRe: RegExp | null,
     grepPatterns: Record<string, string>,
-): { confidence: number; level: 'HIGH' | 'MEDIUM' | 'LOW' | 'NONE'; signals: string[]; isRateLimited: boolean; isWafBlocked: boolean; wafName: string; grepExtracts: Record<string, string> } {
+): MatchComputation {
     const lower = res.body.toLowerCase();
     const signals: string[] = [];
     let score = 0;
 
-    // ── WAF / RATE LIMIT DETECTION ──
-    const waf = detectWaf(res.body, {}, res.status);
+    // ── WAF / RATE LIMIT ──
+    const waf = detectWaf(res.body, res.headers, res.status);
     const isRateLimited = res.status === 429;
     const isWafBlocked = waf.isWaf && [403, 406, 503].includes(res.status) && res.status !== baseline.statusCode;
 
-    if (isRateLimited || isWafBlocked) {
+    const retryAfterRaw = res.headers['retry-after'];
+    const retryAfter = retryAfterRaw ? parseInt(retryAfterRaw, 10) : undefined;
+
+    if (isRateLimited) {
         return {
             confidence: 0,
             level: 'NONE',
-            signals: [isRateLimited ? `Rate-limited (HTTP 429)` : `WAF blocked by ${waf.name} (HTTP ${res.status})`],
-            isRateLimited,
-            isWafBlocked,
-            wafName: waf.name,
+            signals: [`Rate-limited (HTTP 429${Number.isFinite(retryAfter) ? `, retry after ${retryAfter}s` : ''})`],
+            isRateLimited: true,
+            isWafBlocked: false,
+            wafName: '',
             grepExtracts: {},
+            findingType: 'none',
+            authState: 'unknown',
+            retryAfter: Number.isFinite(retryAfter) ? retryAfter : undefined,
         };
     }
 
-    // ── EXPLICIT FAILURE INDICATORS — check first ──
+    if (isWafBlocked) {
+        return {
+            confidence: 0,
+            level: 'NONE',
+            signals: [`WAF blocked by ${waf.name} (HTTP ${res.status})`],
+            isRateLimited: false,
+            isWafBlocked: true,
+            wafName: waf.name,
+            grepExtracts: {},
+            findingType: 'none',
+            authState: 'unknown',
+        };
+    }
+
+    // ── FINDING CLASSIFICATION (MFA, lockout, enumeration, success) ──
+    const finding = classifyResponse(res.status, res.body, res.location, baseline);
+    score += finding.scoreDelta;
+    signals.push(...finding.signals);
+
+    // ── EXPLICIT FAILURE INDICATORS ──
     for (const indicator of failureIndicators) {
-        if (lower.includes(indicator.toLowerCase())) {
-            signals.push(`Failure indicator found: "${indicator}"`);
-            score -= 30; // Strong negative signal
+        const needle = indicator.toLowerCase().trim();
+        if (!needle || needle === 'error') continue; // "error" alone is too broad
+        if (lower.includes(needle)) {
+            signals.push(`Failure indicator: "${indicator}"`);
+            score -= 25;
         }
     }
 
-    // ── SIGNAL 1: Status Code Divergence (max +25) ──
-    if (res.status !== baseline.statusCode) {
-        if ([301, 302, 303, 307, 308].includes(res.status)) {
-            // Redirect — check where it goes
-            if (res.location) {
-                const locLower = (res.location || '').toLowerCase();
-                if (locLower.includes('login') || locLower.includes('signin') || locLower.includes('error') || locLower.includes('denied')) {
-                    signals.push(`Redirect back to auth: ${res.location}`);
-                    score -= 10;
-                } else {
-                    signals.push(`Auth redirect to: ${res.location} (was ${baseline.statusCode})`);
-                    score += 25;
-                }
-            } else {
-                signals.push(`Status changed: ${baseline.statusCode} → ${res.status}`);
-                score += 15;
-            }
-        } else if (res.status === 200 && baseline.statusCode !== 200) {
-            signals.push(`Status 200 (baseline was ${baseline.statusCode})`);
-            score += 25;
-        } else {
-            signals.push(`Status diverged: ${baseline.statusCode} → ${res.status}`);
-            score += 10;
-        }
+    // ── STATUS DIVERGENCE ──
+    if (res.status !== baseline.statusCode && !(res.status >= 300 && res.status < 400)) {
+        signals.push(`Status diverged: ${baseline.statusCode} → ${res.status}`);
+        score += res.status >= 200 && res.status < 300 ? 15 : 5;
     }
 
-    // ── SIGNAL 2: Content-Length Statistical Deviation (max +20) ──
+    // ── LENGTH DEVIATION ──
     const lenDiff = Math.abs(res.body.length - baseline.medianLength);
-    const threshold = Math.max(baseline.stdDevLength * 2, baseline.medianLength * 0.03); // 2σ or 3%, whichever is larger
+    const threshold = Math.max(baseline.stdDevLength * 2, baseline.medianLength * 0.03);
     if (lenDiff > threshold && threshold > 0) {
         const sigma = baseline.stdDevLength > 0 ? (lenDiff / baseline.stdDevLength).toFixed(1) : 'inf';
         signals.push(`Length deviation: ${res.body.length} vs median ${baseline.medianLength} (${sigma}σ)`);
-        score += Math.min(20, Math.round((lenDiff / baseline.medianLength) * 100));
+        score += Math.min(15, Math.round((lenDiff / Math.max(baseline.medianLength, 1)) * 100));
     }
 
-    // ── SIGNAL 3: Structural Hash Change (max +20) ──
+    // ── STRUCTURE / CONTENT ──
     const resStructHash = structuralHash(res.body);
     const structuralMatch = baseline.structuralHashes.includes(resStructHash);
     if (!structuralMatch) {
-        signals.push(`HTML structure changed (hash: ${resStructHash})`);
-        score += 20;
+        signals.push(`HTML structure changed (${resStructHash})`);
+        score += 15;
     }
 
-    // ── SIGNAL 4: Body Content Hash Change ──
     const resBodyHash = stableBodyHash(res.body);
-    const bodyHashMatch = baseline.bodyHashes.includes(resBodyHash);
-    if (!bodyHashMatch && structuralMatch) {
-        // Structure same but content different — moderate signal
-        signals.push(`Content hash changed: ${resBodyHash}`);
+    if (!baseline.bodyHashes.includes(resBodyHash) && structuralMatch) {
+        signals.push(`Content changed (${resBodyHash})`);
         score += 8;
     }
 
-    // ── SIGNAL 5: Success Keyword Detection (max +15) ──
+    // ── SUCCESS KEYWORDS ──
     for (const indicator of successIndicators) {
-        if (lower.includes(indicator.toLowerCase())) {
+        const needle = indicator.toLowerCase().trim();
+        if (needle && lower.includes(needle)) {
             signals.push(`Success indicator: "${indicator}"`);
-            score += 15;
-            break; // Only count once
+            score += 12;
+            break;
         }
     }
 
-    // ── SIGNAL 6: Auth Element Analysis (max +10) ──
+    // ── AUTH ELEMENTS ──
     const resElements = detectAuthElements(res.body);
-    if (resElements.hasLogout && !baseline.authElements.hasLogout) {
-        signals.push('Logout button appeared');
-        score += 10;
-    }
-    if (resElements.hasDashboard && !baseline.authElements.hasDashboard) {
-        signals.push('Dashboard content appeared');
-        score += 10;
-    }
-    if (!resElements.hasLoginForm && baseline.authElements.hasLoginForm) {
-        signals.push('Login form disappeared');
-        score += 8;
-    }
-    if (resElements.hasErrorDiv && baseline.authElements.hasErrorDiv) {
-        // Both have error — probably still the same login page
-        score -= 5;
-    }
+    if (resElements.hasLogout && !baseline.authElements.hasLogout) score += 10;
+    if (resElements.hasDashboard && !baseline.authElements.hasDashboard) score += 8;
+    if (!resElements.hasLoginForm && baseline.authElements.hasLoginForm) score += 8;
+    if (resElements.hasErrorDiv && baseline.authElements.hasErrorDiv) score -= 5;
 
-    // ── SIGNAL 7: Title Change (max +5) ──
+    // ── TITLE ──
     const resTitle = extractTitle(res.body);
     if (resTitle && baseline.title && resTitle !== baseline.title) {
-        signals.push(`Page title changed: "${baseline.title}" → "${resTitle}"`);
+        signals.push(`Title changed: "${baseline.title}" → "${resTitle}"`);
         score += 5;
     }
 
-    // ── SIGNAL 8: Response Time Anomaly (max +5) ──
+    // ── RESPONSE TIME ──
     if (responseTimeThreshold > 0 && res.responseTime > responseTimeThreshold) {
-        signals.push(`Response time anomaly: ${res.responseTime}ms (threshold: ${responseTimeThreshold}ms)`);
+        signals.push(`Response time anomaly: ${res.responseTime}ms (threshold ${responseTimeThreshold}ms)`);
         score += 5;
     } else if (avgBaselineTime > 0 && res.responseTime > avgBaselineTime * 3) {
-        signals.push(`Response 3x slower: ${res.responseTime}ms vs avg ${avgBaselineTime}ms`);
+        signals.push(`3x slower than baseline: ${res.responseTime}ms vs ${Math.round(avgBaselineTime)}ms`);
         score += 3;
     }
 
-    // ── SIGNAL 9: N-gram Similarity (penalty for high similarity to baseline) ──
+    // ── SIMILARITY ──
     if (baseline.bodies.length > 0) {
-        const similarities = baseline.bodies.map(b => ngramSimilarity(res.body, b));
-        const maxSimilarity = Math.max(...similarities);
+        const maxSimilarity = Math.max(...baseline.bodies.map(b => ngramSimilarity(res.body, b)));
         if (maxSimilarity > 95) {
-            // Very similar to baseline — strongly suggests NOT a match
-            signals.push(`Response nearly identical to baseline (${maxSimilarity}% similar)`);
+            signals.push(`Response nearly identical to baseline (${maxSimilarity}%)`);
             score -= 15;
         } else if (maxSimilarity < 50 && res.body.length > 100) {
-            // Very different from baseline — good signal
-            signals.push(`Response substantially different from baseline (${maxSimilarity}% similar)`);
+            signals.push(`Substantially different from baseline (${maxSimilarity}%)`);
             score += 5;
         }
     }
 
-    // ── SIGNAL 10: Custom Regex Match ──
+    // ── CUSTOM REGEX ──
     if (customMatchRe && customMatchRe.test(res.body)) {
-        signals.push(`Custom regex matched`);
+        signals.push('Custom match regex matched');
         score += 20;
     }
     if (customNegativeRe && customNegativeRe.test(res.body)) {
-        signals.push(`Negative regex matched — forced non-match`);
+        signals.push('Negative regex matched — suppressed');
         score -= 40;
     }
 
     // ── GREP-EXTRACT ──
     const grepExtracts: Record<string, string> = {};
-    for (const [name, pattern] of Object.entries(grepPatterns)) {
+    for (const [name, pattern] of Object.entries(grepPatterns || {})) {
         try {
             const re = new RegExp(pattern, 'i');
             const match = res.body.match(re);
-            if (match) {
-                grepExtracts[name] = match[1] || match[0];
-            }
+            if (match) grepExtracts[name] = match[1] || match[0];
         } catch { /* skip invalid regex */ }
     }
 
-    // Clamp score to 0-100
-    const finalScore = Math.max(0, Math.min(100, score));
+    // A confirmed structural finding should never be buried by generic noise.
+    if (finding.findingType !== 'none' && score < 50) score = 50;
 
-    const level: 'HIGH' | 'MEDIUM' | 'LOW' | 'NONE' = finalScore >= 80 ? 'HIGH' :
-        finalScore >= 50 ? 'MEDIUM' :
-            finalScore >= 15 ? 'LOW' : 'NONE';
+    const finalScore = Math.max(0, Math.min(100, score));
+    const level: MatchComputation['level'] = finalScore >= 80 ? 'HIGH'
+        : finalScore >= 50 ? 'MEDIUM'
+            : finalScore >= 20 ? 'LOW' : 'NONE';
 
     return {
         confidence: finalScore,
@@ -799,6 +1143,10 @@ function computeConfidence(
         isWafBlocked: false,
         wafName: '',
         grepExtracts,
+        findingType: finding.findingType,
+        authState: finding.authState,
+        retryAfter: Number.isFinite(retryAfter) ? retryAfter : undefined,
+        redirectUrl: finding.redirectUrl,
     };
 }
 
@@ -827,7 +1175,6 @@ function generateAttackPayloads(
 
     switch (mode) {
         case 'sniper':
-            // Single payload list into single position
             for (const payload of wordlist) {
                 payloads.push({
                     username: payloadMode === 'usernames' ? payload : staticUsername,
@@ -837,23 +1184,20 @@ function generateAttackPayloads(
             }
             break;
 
-        case 'pitchfork':
-            // Two parallel lists — zip them together
-            {
-                const len = Math.min(wordlist.length, wordlist2.length);
-                for (let i = 0; i < len; i++) {
-                    payloads.push({
-                        username: wordlist[i],
-                        password: wordlist2[i],
-                        rawPayload: wordlist[i],
-                        rawPayload2: wordlist2[i],
-                    });
-                }
+        case 'pitchfork': {
+            const len = Math.min(wordlist.length, wordlist2.length);
+            for (let i = 0; i < len; i++) {
+                payloads.push({
+                    username: wordlist[i],
+                    password: wordlist2[i],
+                    rawPayload: wordlist[i],
+                    rawPayload2: wordlist2[i],
+                });
             }
             break;
+        }
 
         case 'cluster-bomb':
-            // All combinations username × password
             for (const user of wordlist) {
                 for (const pass of wordlist2) {
                     payloads.push({
@@ -867,15 +1211,12 @@ function generateAttackPayloads(
             break;
 
         case 'credential-stuffing':
-            // Combo list: user:pass format
             for (const combo of comboList) {
                 const sepIdx = combo.indexOf(':');
                 if (sepIdx > 0) {
-                    const user = combo.substring(0, sepIdx);
-                    const pass = combo.substring(sepIdx + 1);
                     payloads.push({
-                        username: user,
-                        password: pass,
+                        username: combo.substring(0, sepIdx),
+                        password: combo.substring(sepIdx + 1),
                         rawPayload: combo,
                     });
                 }
@@ -887,402 +1228,604 @@ function generateAttackPayloads(
 }
 
 // ──────────────────────────────────────────
+// CURL BUILDER
+// ──────────────────────────────────────────
+function shellQuote(value: string): string {
+    return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function buildCurl(url: string, method: string, headers: Record<string, string>, body?: string): string {
+    const parts = ['curl -i -sS', '-X', method, shellQuote(url)];
+    for (const [key, value] of Object.entries(headers)) {
+        if (!value) continue;
+        parts.push('-H', shellQuote(`${key}: ${value}`));
+    }
+    if (body !== undefined) parts.push('--data-raw', shellQuote(body));
+    return parts.join(' ');
+}
+
+// ──────────────────────────────────────────
 // MAIN HANDLER
 // ──────────────────────────────────────────
 export const handler = async (req: Request): Promise<Response> => {
     if (req.method === 'OPTIONS') {
         return new Response(null, { headers: corsHeaders });
     }
+
+    let body: any;
     try {
-        const body = await req.json();
-        const {
-            targetUrl,
-            username = '',
-            password = 'password',
-            usernameField,
-            passwordField,
-            method = 'POST',
-            payloads,
-            payloads2 = [],
-            payloadMode = 'passwords',
-            comboList = [],
-            attackMode = 'sniper' as AttackMode,
-            csrfField,
-            csrfValue,
-            extraFields = {},
-            autoDetect = true,
-            aiPrompt = '',
-            successIndicators = ['dashboard', 'welcome', 'logout', 'my account', 'profile', 'signed in', 'logged in'],
-            failureIndicators = ['invalid', 'incorrect', 'wrong', 'failed', 'error', 'denied', 'try again', 'bad credentials', 'unauthorized', 'authentication failed'],
-            // Payload processing
-            payloadRules = ['none'] as PayloadRule[],
-            payloadPrefix = '',
-            payloadSuffix = '',
-            // Throttle controls
-            delayMs = 200,
-            concurrency = 3,
-            adaptiveThrottle = true,
-            // CSRF refresh per request
-            refreshCsrf = false,
-            // Match rules
-            matchRegex = '',
-            negativeMatchRegex = '',
-            responseTimeThreshold = 0,
-            // Grep-extract patterns
-            grepPatterns = {} as Record<string, string>,
-            // Custom headers
-            customHeaders = {} as Record<string, string>,
-            // Content type
-            contentType = 'auto',
-        } = body;
-
-        if (!targetUrl) {
-            return new Response(
-                JSON.stringify({ error: 'targetUrl is required' }),
-                { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-            );
-        }
-
-        // Validate URL format
-        let target: URL;
-        try {
-            // Auto-prepend https:// if no protocol
-            const urlStr = targetUrl.match(/^https?:\/\//) ? targetUrl : `https://${targetUrl}`;
-            target = new URL(urlStr);
-        } catch {
-            return new Response(
-                JSON.stringify({ error: `Invalid target URL: "${targetUrl}". Please provide a valid URL like https://example.com/login` }),
-                { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-            );
-        }
-        
-        const resolvedTargetUrl = target.href;
-        console.log(`[Intruder] Starting attack on ${resolvedTargetUrl} | user: ${username} | mode: ${payloadMode} | attackMode: ${attackMode}`);
-
-        // ────────────────────────────────────────
-        // STEP 1: Fetch login page + form detection
-        // ────────────────────────────────────────
-        let formInfo: FormInfo | null = null;
-        const cookieJar = new CookieJar();
-
-        if (autoDetect) {
-            try {
-                const pageResp = await rawRequest(resolvedTargetUrl, { followRedirects: true, maxRedirects: 3 });
-                if (pageResp) {
-                    cookieJar.update(pageResp.setCookies);
-                    formInfo = detectLoginForm(pageResp.body, target.origin);
-                    console.log(`[Intruder] Detected form: action=${formInfo?.action} user=${formInfo?.usernameField} pass=${formInfo?.passwordField} csrf=${formInfo?.csrfField}`);
-                }
-            } catch (e) {
-                console.log(`[Intruder] Form detection failed: ${e}`);
-            }
-        }
-
-        // Use detected or provided fields
-        const actualUserField = usernameField || formInfo?.usernameField || 'username';
-        const actualPassField = passwordField || formInfo?.passwordField || 'password';
-        const actualMethod = method || formInfo?.method || 'POST';
-        const actualAction = formInfo?.action || resolvedTargetUrl;
-        const actualCsrfField = csrfField || formInfo?.csrfField;
-        let actualCsrfValue = csrfValue || formInfo?.csrfValue;
-        const actualExtraFields = { ...formInfo?.extraFields, ...extraFields };
-
-        // Determine content type
-        const isJsonEndpoint = contentType === 'json' || (contentType === 'auto' && (formInfo?.isJsonEndpoint ||
-            actualAction.includes('/api/') || actualAction.includes('graphql') || actualAction.includes('.json')));
-        const requestContentType = isJsonEndpoint ? 'application/json' : 'application/x-www-form-urlencoded';
-
-        // ────────────────────────────────────────
-        // STEP 2: Generate wordlist(s)
-        // ────────────────────────────────────────
-        let wordlist = payloads && Array.isArray(payloads) && payloads.length > 0
-            ? payloads
-            : await generateSmartWordlist(target.hostname, username, payloadMode, aiPrompt);
-
-        let wordlist2Items = payloads2 && Array.isArray(payloads2) && payloads2.length > 0
-            ? payloads2
-            : [];
-
-        let comboListItems = comboList && Array.isArray(comboList) && comboList.length > 0
-            ? comboList
-            : [];
-
-        // For cluster-bomb/pitchfork without explicit list2, auto-generate
-        if (['pitchfork', 'cluster-bomb'].includes(attackMode) && wordlist2Items.length === 0) {
-            wordlist2Items = await generateSmartWordlist(target.hostname, username,
-                payloadMode === 'passwords' ? 'usernames' : 'passwords', aiPrompt);
-        }
-
-        // Generate attack payloads based on mode
-        const attackPayloads = generateAttackPayloads(
-            attackMode as AttackMode,
-            payloadMode,
-            wordlist,
-            wordlist2Items,
-            username || 'admin',
-            password || 'password',
-            comboListItems,
+        body = await req.json();
+    } catch {
+        return new Response(
+            JSON.stringify({ error: 'Invalid JSON body' }),
+            { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
         );
+    }
 
-        console.log(`[Intruder] Attack payloads: ${attackPayloads.length} (mode: ${attackMode})`);
+    const {
+        targetUrl,
+        username = '',
+        password = 'password',
+        usernameField,
+        passwordField,
+        method,
+        payloads,
+        payloads2 = [],
+        payloadMode = 'passwords',
+        comboList = [],
+        attackMode = 'sniper' as AttackMode,
+        csrfField,
+        csrfValue,
+        extraFields = {},
+        autoDetect = true,
+        aiPrompt = '',
+        successIndicators = ['dashboard', 'welcome', 'logout', 'my account', 'profile', 'signed in', 'logged in'],
+        failureIndicators = ['invalid', 'incorrect', 'wrong', 'failed', 'denied', 'try again', 'bad credentials', 'unauthorized', 'authentication failed'],
+        payloadRules = ['none'] as PayloadRule[],
+        payloadPrefix = '',
+        payloadSuffix = '',
+        delayMs = 150,
+        concurrency = 4,
+        adaptiveThrottle = true,
+        refreshCsrf = false,
+        matchRegex = '',
+        negativeMatchRegex = '',
+        responseTimeThreshold = 0,
+        grepPatterns = {} as Record<string, string>,
+        customHeaders = {} as Record<string, string>,
+        contentType = 'auto',
+        maxRequests = 2000,
+        deadlineMs = 180000,
+        baselineRequests = 1,
+        stopOnSuccess = true,
+        followAuthRedirects = true,
+    } = body || {};
 
-        // ────────────────────────────────────────
-        // STEP 3: Multi-Baseline Establishment (3 baselines)
-        // ────────────────────────────────────────
-        const baselineCount = 3;
-        const baselineResponses: RawResponse[] = [];
-        const baselineTimesArr: number[] = [];
+    if (!targetUrl) {
+        return new Response(
+            JSON.stringify({ error: 'targetUrl is required' }),
+            { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
+        );
+    }
 
-        for (let b = 0; b < baselineCount; b++) {
-            const baselinePayload = `baseline_invalid_${Date.now()}_${b}_${Math.random().toString(36).slice(2)}`;
-            const baselineBody: Record<string, string> = {
-                [actualUserField]: payloadMode === 'usernames' ? baselinePayload : (username || 'admin'),
-                [actualPassField]: payloadMode === 'passwords' ? baselinePayload : 'invalidpassword_baseline',
-                ...actualExtraFields,
-            };
-            if (actualCsrfField && actualCsrfValue) {
-                baselineBody[actualCsrfField] = actualCsrfValue;
-            }
+    if (!['sniper', 'pitchfork', 'cluster-bomb', 'credential-stuffing'].includes(attackMode)) {
+        return new Response(
+            JSON.stringify({ error: 'attackMode must be sniper, pitchfork, cluster-bomb, or credential-stuffing' }),
+            { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
+        );
+    }
 
-            const bodyStr = isJsonEndpoint
-                ? JSON.stringify(baselineBody)
-                : new URLSearchParams(baselineBody).toString();
+    let target: URL;
+    try {
+        const urlStr = String(targetUrl).match(/^https?:\/\//i) ? String(targetUrl) : `https://${targetUrl}`;
+        target = new URL(urlStr);
+    } catch {
+        return new Response(
+            JSON.stringify({ error: `Invalid target URL: "${targetUrl}". Provide a URL like https://example.com/login` }),
+            { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
+        );
+    }
 
-            const baseResp = await rawRequest(actualAction, {
-                method: actualMethod,
-                headers: {
-                    'Content-Type': requestContentType,
-                    ...customHeaders,
-                },
-                body: bodyStr,
-                cookies: cookieJar.isEmpty() ? undefined : cookieJar.toString(),
-                followRedirects: false, // DON'T follow — we want raw status
-            });
+    const resolvedTargetUrl = target.href;
+    const encoder = new TextEncoder();
 
-            if (baseResp) {
-                cookieJar.update(baseResp.setCookies);
-                baselineResponses.push(baseResp);
-                baselineTimesArr.push(baseResp.responseTime);
-            }
-
-            // Small delay between baselines
-            if (b < baselineCount - 1) {
-                await new Promise(r => setTimeout(r, 150));
-            }
-        }
-
-        if (baselineResponses.length === 0) {
-            return new Response(
-                JSON.stringify({ error: 'All baseline requests failed — target may be unreachable' }),
-                { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-            );
-        }
-
-        // Build statistical baseline profile
-        const baselineProfile: BaselineProfile = {
-            statusCode: baselineResponses[0].status,
-            contentLengths: baselineResponses.map(r => r.body.length),
-            medianLength: computeMedian(baselineResponses.map(r => r.body.length)),
-            stdDevLength: computeStdDev(baselineResponses.map(r => r.body.length)),
-            bodyHashes: baselineResponses.map(r => stableBodyHash(r.body)),
-            structuralHashes: [...new Set(baselineResponses.map(r => structuralHash(r.body)))],
-            title: extractTitle(baselineResponses[0].body),
-            authElements: detectAuthElements(baselineResponses[0].body),
-            bodies: baselineResponses.map(r => r.body.substring(0, 5000)),
-            redirectUrl: baselineResponses[0].location,
-        };
-
-        const avgBaselineTime = baselineTimesArr.reduce((a, b) => a + b, 0) / baselineTimesArr.length;
-
-        console.log(`[Intruder] Baseline: status=${baselineProfile.statusCode} medianLen=${baselineProfile.medianLength} stdDev=${baselineProfile.stdDevLength.toFixed(0)} title="${baselineProfile.title}" hashes=${baselineProfile.bodyHashes.join(',')}`);
-
-        // ────────────────────────────────────────
-        // STEP 4: Attack in batches
-        // ────────────────────────────────────────
-        const results: IntruderResult[] = [];
-        let batchSize = Math.max(1, Math.min(concurrency, 20));
-        let actualDelay = Math.max(50, Math.min(delayMs, 5000));
-        let adaptiveThrottleActivated = false;
-
-        // Pre-compile regex
-        let customMatchRe: RegExp | null = null;
-        let customNegativeRe: RegExp | null = null;
-        try { if (matchRegex) customMatchRe = new RegExp(matchRegex, 'i'); } catch { /* skip */ }
-        try { if (negativeMatchRegex) customNegativeRe = new RegExp(negativeMatchRegex, 'i'); } catch { /* skip */ }
-
-        for (let i = 0; i < attackPayloads.length; i += batchSize) {
-            const batch = attackPayloads.slice(i, i + batchSize);
-
-            const batchPromises = batch.map(async (attackPayload) => {
+    const stream = new ReadableStream({
+        async start(controller) {
+            const send = (event: string, data: any) => {
                 try {
-                    // Apply payload processing rules
-                    const processedPassword = applyPayloadRules(attackPayload.password, payloadRules, payloadPrefix, payloadSuffix);
-                    const processedUsername = attackPayload.username; // Username typically not processed
+                    controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+                } catch { /* client disconnected */ }
+            };
 
-                    // CSRF Refresh: re-fetch login page for a fresh token
-                    if (refreshCsrf && actualCsrfField) {
-                        try {
-                            const csrfResp = await rawRequest(targetUrl, {
-                                followRedirects: true,
-                                cookies: cookieJar.isEmpty() ? undefined : cookieJar.toString(),
-                            });
-                            if (csrfResp) {
-                                cookieJar.update(csrfResp.setCookies);
-                                const csrfMatch = csrfResp.body.match(new RegExp(`name=["']${actualCsrfField}["'][^>]*value=["']([^"']*)["']`, 'i'))
-                                    || csrfResp.body.match(new RegExp(`value=["']([^"']*)["'][^>]*name=["']${actualCsrfField}["']`, 'i'));
-                                if (csrfMatch) actualCsrfValue = csrfMatch[1];
-                            }
-                        } catch { /* use existing value */ }
+            try {
+                console.log(`[Intruder] Starting attack on ${resolvedTargetUrl} | user: ${username} | mode: ${payloadMode} | attackMode: ${attackMode}`);
+                send('progress', { phase: 'detect', message: 'Fetching login page...', tested: 0, total: 0 });
+
+                const perRequestTimeout = Math.max(3000, Math.min(15000, Number(body?.timeoutMs) || 15000));
+                const overallDeadline = Date.now() + Math.max(15000, Math.min(Number(deadlineMs) || 180000, 260000));
+                const maxAttackRequests = Math.max(1, Math.min(Number(maxRequests) || 2000, 5000));
+
+                // ── STEP 1: Fetch login page + form detection ──
+                let formInfo: FormInfo | null = null;
+                let loginPageUrl = resolvedTargetUrl;
+                let baseCookies = '';
+
+                if (autoDetect) {
+                    try {
+                        const pageResp = await rawRequest(resolvedTargetUrl, {
+                            followRedirects: true,
+                            maxRedirects: 5,
+                            timeoutMs: perRequestTimeout,
+                            deadlineAt: overallDeadline,
+                        });
+                        if (pageResp) {
+                            loginPageUrl = pageResp.finalUrl;
+                            const jar = new Map<string, string>();
+                            setCookiesToJar(jar, pageResp.setCookies);
+                            baseCookies = jarToHeader(jar);
+                            formInfo = detectLoginForm(pageResp.body, pageResp.finalUrl);
+                            console.log(`[Intruder] Form: action=${formInfo?.action} user=${formInfo?.usernameField} pass=${formInfo?.passwordField} csrf=${formInfo?.csrfField} json=${formInfo?.isJsonEndpoint}`);
+                        }
+                    } catch (e) {
+                        console.log(`[Intruder] Form detection failed: ${e instanceof Error ? e.message : e}`);
+                    }
+                }
+
+                const actualUserField = usernameField || formInfo?.usernameField || 'username';
+                const actualPassField = passwordField || formInfo?.passwordField || 'password';
+                const actualMethod = (method || formInfo?.method || 'POST').toUpperCase();
+                const actualAction = formInfo?.action || resolvedTargetUrl;
+                const actualCsrfField = csrfField || formInfo?.csrfField;
+                const initialCsrfValue = csrfValue || formInfo?.csrfValue;
+                const actualExtraFields: Record<string, string> = { ...formInfo?.extraFields, ...extraFields };
+
+                const isJsonEndpoint = contentType === 'json' ||
+                    (contentType === 'auto' && !!formInfo?.isJsonEndpoint);
+
+                // ── STEP 2: Generate wordlist(s) ──
+                let wordlist: string[] = payloads && Array.isArray(payloads) && payloads.length > 0
+                    ? payloads.map((value: unknown) => String(value))
+                    : await generateSmartWordlist(target.hostname, username, payloadMode, aiPrompt);
+
+                let wordlist2Items: string[] = payloads2 && Array.isArray(payloads2) && payloads2.length > 0
+                    ? payloads2.map((value: unknown) => String(value))
+                    : [];
+
+                let comboListItems: string[] = comboList && Array.isArray(comboList) && comboList.length > 0
+                    ? comboList.map((value: unknown) => String(value))
+                    : [];
+
+                if (['pitchfork', 'cluster-bomb'].includes(attackMode) && wordlist2Items.length === 0) {
+                    wordlist2Items = await generateSmartWordlist(
+                        target.hostname,
+                        username,
+                        payloadMode === 'passwords' ? 'usernames' : 'passwords',
+                        aiPrompt,
+                    );
+                }
+
+                let attackPayloads = generateAttackPayloads(
+                    attackMode as AttackMode,
+                    payloadMode,
+                    wordlist,
+                    wordlist2Items,
+                    username || 'admin',
+                    password || 'password',
+                    comboListItems,
+                );
+
+                const truncate = (list: AttackPayload[], limit: number): { list: AttackPayload[]; truncated: boolean } => {
+                    if (list.length <= limit) return { list, truncated: false };
+                    return { list: list.slice(0, limit), truncated: true };
+                };
+                const limited = truncate(attackPayloads, maxAttackRequests);
+                attackPayloads = limited.list;
+                const truncated = limited.truncated;
+
+                if (attackPayloads.length === 0) {
+                    send('error', { error: 'No attack payloads generated. Provide a wordlist or an AI prompt.' });
+                    controller.close();
+                    return;
+                }
+
+                send('progress', {
+                    phase: 'baseline',
+                    message: `Testing ${attackPayloads.length} payloads against ${actualAction}...`,
+                    tested: 0,
+                    total: attackPayloads.length,
+                    formDetected: !!formInfo,
+                    formInfo: formInfo ? {
+                        action: formInfo.action,
+                        method: formInfo.method,
+                        usernameField: actualUserField,
+                        passwordField: actualPassField,
+                        hasCsrf: !!actualCsrfField,
+                        isJsonEndpoint,
+                    } : null,
+                    wordlistSize: attackPayloads.length,
+                    truncated,
+                });
+
+                // ── STEP 3: Build a per-request prepared login attempt ──
+                const prepareAttempt = async (): Promise<{ cookies: string; csrf: string | undefined }> => {
+                    if (!refreshCsrf || !actualCsrfField) {
+                        return { cookies: baseCookies, csrf: initialCsrfValue };
                     }
 
-                    const attackBody: Record<string, string> = {
-                        [actualUserField]: processedUsername,
-                        [actualPassField]: processedPassword,
+                    const fresh = await rawRequest(loginPageUrl, {
+                        followRedirects: true,
+                        maxRedirects: 3,
+                        cookies: baseCookies,
+                        timeoutMs: perRequestTimeout,
+                        deadlineAt: overallDeadline,
+                    });
+                    if (!fresh) return { cookies: baseCookies, csrf: initialCsrfValue };
+
+                    const jar = parseCookieHeader(baseCookies);
+                    setCookiesToJar(jar, fresh.setCookies);
+                    const token = extractCsrfToken(fresh.body, actualCsrfField) ?? initialCsrfValue;
+                    return { cookies: jarToHeader(jar), csrf: token };
+                };
+
+                const buildFields = (user: string, pass: string, csrf: string | undefined): Record<string, string> => {
+                    const fields: Record<string, string> = {
+                        [actualUserField]: user,
+                        [actualPassField]: pass,
                         ...actualExtraFields,
                     };
-                    if (actualCsrfField && actualCsrfValue) {
-                        attackBody[actualCsrfField] = actualCsrfValue;
+                    if (actualCsrfField && csrf) fields[actualCsrfField] = csrf;
+                    return fields;
+                };
+
+                const sendAttempt = async (
+                    user: string,
+                    pass: string,
+                ): Promise<{ response: RawResponse | null; fields: Record<string, string>; headers: Record<string, string>; requestUrl: string; body?: string }> => {
+                    const prepared = await prepareAttempt();
+                    const fields = buildFields(user, pass, prepared.csrf);
+                    const requestUrl = buildRequestUrl(actualAction, actualMethod, fields);
+                    const payloadBody = actualMethod === 'GET' ? undefined : buildRequestBody(fields, isJsonEndpoint);
+
+                    const headers: Record<string, string> = { ...customHeaders };
+                    const hasContentType = Object.keys(headers).some(key => key.toLowerCase() === 'content-type');
+                    if (actualMethod !== 'GET' && !hasContentType) {
+                        headers['Content-Type'] = isJsonEndpoint ? 'application/json' : 'application/x-www-form-urlencoded';
                     }
 
-                    const bodyStr = isJsonEndpoint
-                        ? JSON.stringify(attackBody)
-                        : new URLSearchParams(attackBody).toString();
-
-                    const resp = await rawRequest(actualAction, {
+                    const response = await rawRequest(requestUrl, {
                         method: actualMethod,
-                        headers: {
-                            'Content-Type': requestContentType,
-                            ...customHeaders,
-                        },
-                        body: bodyStr,
-                        cookies: cookieJar.isEmpty() ? undefined : cookieJar.toString(),
-                        followRedirects: false, // Don't follow — capture raw status
-                        timeoutMs: 15000,
+                        headers,
+                        body: payloadBody,
+                        cookies: prepared.cookies,
+                        followRedirects: false,
+                        timeoutMs: perRequestTimeout,
+                        deadlineAt: overallDeadline,
                     });
 
-                    if (!resp) {
+                    return { response, fields, headers, requestUrl, body: payloadBody };
+                };
+
+                // ── STEP 4: Baseline (sequential; cookie state stays consistent) ──
+                // One failed login is usually enough and avoids burning through a
+                // small lockout budget before the real attack starts.
+                const baselineCount = Math.max(1, Math.min(Number(baselineRequests) || 1, 3));
+                const baselineResponses: RawResponse[] = [];
+                const baselineTimes: number[] = [];
+
+                for (let i = 0; i < baselineCount; i++) {
+                    if (Date.now() >= overallDeadline) break;
+
+                    const marker = `authunt_invalid_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 8)}`;
+                    const baselineUser = payloadMode === 'usernames' ? marker : (username || 'admin');
+                    const baselinePass = payloadMode === 'passwords' ? marker : 'invalidpassword_baseline';
+
+                    const attempt = await sendAttempt(baselineUser, baselinePass);
+                    if (attempt.response) {
+                        baselineResponses.push(attempt.response);
+                        baselineTimes.push(attempt.response.responseTime);
+
+                        const jar = parseCookieHeader(baseCookies);
+                        setCookiesToJar(jar, attempt.response.setCookies);
+                        baseCookies = jarToHeader(jar);
+                    }
+
+                    if (i < baselineCount - 1) {
+                        await new Promise(resolve => setTimeout(resolve, 120));
+                    }
+                }
+
+                if (baselineResponses.length === 0) {
+                    send('error', { error: 'All baseline requests failed — target may be unreachable' });
+                    controller.close();
+                    return;
+                }
+
+                const primaryBaseline = baselineResponses[0];
+                const baselineProfile: BaselineProfile = {
+                    statusCode: primaryBaseline.status,
+                    contentLengths: baselineResponses.map(r => r.body.length),
+                    medianLength: computeMedian(baselineResponses.map(r => r.body.length)),
+                    stdDevLength: computeStdDev(baselineResponses.map(r => r.body.length)),
+                    bodyHashes: baselineResponses.map(r => stableBodyHash(r.body)),
+                    structuralHashes: [...new Set(baselineResponses.map(r => structuralHash(r.body)))],
+                    title: extractTitle(primaryBaseline.body),
+                    authElements: detectAuthElements(primaryBaseline.body),
+                    bodies: baselineResponses.map(r => r.body.substring(0, 5000)),
+                    bodyLower: baselineResponses.map(r => r.body.toLowerCase()).join(' '),
+                    redirectUrl: primaryBaseline.location,
+                };
+
+                const avgBaselineTime = baselineTimes.reduce((a, b) => a + b, 0) / Math.max(baselineTimes.length, 1);
+
+                send('progress', {
+                    phase: 'baseline_done',
+                    message: `Baseline: HTTP ${baselineProfile.statusCode} | ${baselineProfile.medianLength}B | title "${baselineProfile.title || 'N/A'}"`,
+                    tested: 0,
+                    total: attackPayloads.length,
+                    baseline: {
+                        status: baselineProfile.statusCode,
+                        contentLength: baselineProfile.medianLength,
+                        contentLengthStdDev: Math.round(baselineProfile.stdDevLength),
+                        bodyHash: baselineProfile.bodyHashes[0],
+                        title: baselineProfile.title,
+                    },
+                });
+
+                // ── STEP 5: Attack ──
+                const results: IntruderResult[] = [];
+                const findingCounts: Record<FindingType, number> = {
+                    'login-success': 0,
+                    'mfa-required': 0,
+                    'password-change-required': 0,
+                    'account-locked': 0,
+                    'username-enumeration': 0,
+                    'none': 0,
+                };
+
+                const successIndicatorsList = Array.isArray(successIndicators) ? successIndicators : [];
+                const failureIndicatorsList = Array.isArray(failureIndicators) ? failureIndicators : [];
+
+                let batchSize = Math.max(1, Math.min(Number(concurrency) || 4, 15));
+                let actualDelay = Math.max(0, Math.min(Number(delayMs) || 0, 5000));
+                let adaptiveThrottleActivated = false;
+                let timedOut = false;
+                let stopReason = '';
+
+                let customMatchRe: RegExp | null = null;
+                let customNegativeRe: RegExp | null = null;
+                try { if (matchRegex) customMatchRe = new RegExp(matchRegex, 'i'); } catch { /* skip */ }
+                try { if (negativeMatchRegex) customNegativeRe = new RegExp(negativeMatchRegex, 'i'); } catch { /* skip */ }
+
+                const scanStartedAt = Date.now();
+
+                for (let i = 0; i < attackPayloads.length; i += batchSize) {
+                    if (Date.now() >= overallDeadline) {
+                        timedOut = true;
+                        stopReason = 'deadline';
+                        break;
+                    }
+
+                    const batch = attackPayloads.slice(i, i + batchSize);
+
+                    const batchResults = await Promise.all(batch.map(async (attackPayload): Promise<IntruderResult> => {
+                        const processedPassword = applyPayloadRules(attackPayload.password, payloadRules, payloadPrefix, payloadSuffix);
+                        const processedUsername = attackPayload.username;
+
+                        let attempt: Awaited<ReturnType<typeof sendAttempt>>;
+                        try {
+                            attempt = await sendAttempt(processedUsername, processedPassword);
+                        } catch (e) {
+                            return {
+                                payload: attackPayload.rawPayload,
+                                payload2: attackPayload.rawPayload2,
+                                processedPayload: processedPassword,
+                                statusCode: 0,
+                                contentLength: 0,
+                                responseTime: 0,
+                                match: false,
+                                confidence: 0,
+                                confidenceLevel: 'NONE',
+                                findingType: 'none',
+                                authState: 'unknown',
+                                matchReason: `Request error: ${e instanceof Error ? e.message : 'unknown'}`,
+                                matchSignals: [],
+                                responseSnippet: '',
+                                isRateLimited: false,
+                                isWafBlocked: false,
+                                requestUrl: actualAction,
+                                requestMethod: actualMethod,
+                            };
+                        }
+
+                        const resp = attempt.response;
+                        const requestHeaders: Record<string, string> = { ...attempt.headers };
+                        if (!refreshCsrf && baseCookies) requestHeaders.Cookie = baseCookies;
+
+                        if (!resp) {
+                            return {
+                                payload: attackPayload.rawPayload,
+                                payload2: attackPayload.rawPayload2,
+                                processedPayload: processedPassword,
+                                statusCode: 0,
+                                contentLength: 0,
+                                responseTime: 0,
+                                match: false,
+                                confidence: 0,
+                                confidenceLevel: 'NONE',
+                                findingType: 'none',
+                                authState: 'unknown',
+                                matchReason: 'Request failed (timeout or network error)',
+                                matchSignals: [],
+                                responseSnippet: '',
+                                isRateLimited: false,
+                                isWafBlocked: false,
+                                requestUrl: attempt.requestUrl,
+                                requestMethod: actualMethod,
+                                requestHeaders,
+                                curlCommand: buildCurl(attempt.requestUrl, actualMethod, requestHeaders, attempt.body),
+                            };
+                        }
+
+                        // Follow auth-like redirects only to read the resulting page
+                        // body. The original status/redirect is preserved in the result.
+                        let effectiveBody = resp.body;
+                        let effectiveHeaders = resp.headers;
+                        let totalTime = resp.responseTime;
+
+                        if (followAuthRedirects && resp.status >= 300 && resp.status < 400 && resp.location) {
+                            try {
+                                const jar = parseCookieHeader(baseCookies);
+                                setCookiesToJar(jar, resp.setCookies);
+                                const followed = await rawRequest(new URL(resp.location, attempt.requestUrl).href, {
+                                    method: 'GET',
+                                    cookies: jarToHeader(jar),
+                                    followRedirects: true,
+                                    maxRedirects: 3,
+                                    timeoutMs: perRequestTimeout,
+                                    deadlineAt: overallDeadline,
+                                });
+                                if (followed) {
+                                    effectiveBody = followed.body;
+                                    effectiveHeaders = followed.headers;
+                                    totalTime += followed.responseTime;
+                                    setCookiesToJar(jar, followed.setCookies);
+                                    requestHeaders.Cookie = jarToHeader(jar);
+                                }
+                            } catch { /* keep the redirect response */ }
+                        }
+
+                        const matchResult = computeConfidence(
+                            {
+                                status: resp.status,
+                                body: effectiveBody,
+                                responseTime: totalTime,
+                                location: resp.location,
+                                headers: effectiveHeaders,
+                            },
+                            baselineProfile,
+                            successIndicatorsList,
+                            failureIndicatorsList,
+                            avgBaselineTime,
+                            Number(responseTimeThreshold) || 0,
+                            customMatchRe,
+                            customNegativeRe,
+                            grepPatterns,
+                        );
+
+                        // A lockout blocks further meaningful attempts; report it as
+                        // a finding but do not count it as a successful login.
+                        const isMatch = matchResult.confidence >= 50 && matchResult.findingType !== 'account-locked';
+
                         return {
                             payload: attackPayload.rawPayload,
                             payload2: attackPayload.rawPayload2,
                             processedPayload: processedPassword,
-                            statusCode: 0,
-                            contentLength: 0,
-                            responseTime: 0,
-                            match: false,
-                            confidence: 0,
-                            confidenceLevel: 'NONE' as const,
-                            matchReason: 'Request failed (timeout or network error)',
-                            matchSignals: [],
-                            responseSnippet: '',
-                            isRateLimited: false,
-                            isWafBlocked: false,
-                        } as IntruderResult;
+                            statusCode: resp.status,
+                            contentLength: effectiveBody.length,
+                            responseTime: totalTime,
+                            redirectUrl: resp.location || matchResult.redirectUrl,
+                            match: isMatch,
+                            confidence: matchResult.confidence,
+                            confidenceLevel: matchResult.level,
+                            findingType: matchResult.findingType,
+                            authState: matchResult.authState,
+                            matchReason: matchResult.signals.join(' | ') || 'Same as baseline (no divergence)',
+                            matchSignals: matchResult.signals,
+                            responseSnippet: effectiveBody.substring(0, 300).replace(/\s+/g, ' ').trim(),
+                            responseTitle: extractTitle(effectiveBody) || undefined,
+                            isRateLimited: matchResult.isRateLimited,
+                            isWafBlocked: matchResult.isWafBlocked,
+                            wafName: matchResult.wafName || undefined,
+                            grepExtracts: Object.keys(matchResult.grepExtracts).length > 0 ? matchResult.grepExtracts : undefined,
+                            setCookies: resp.setCookies.length > 0 ? resp.setCookies : undefined,
+                            requestUrl: attempt.requestUrl,
+                            requestMethod: actualMethod,
+                            requestHeaders,
+                            curlCommand: buildCurl(attempt.requestUrl, actualMethod, requestHeaders, attempt.body),
+                            retryAfter: matchResult.retryAfter,
+                        };
+                    }));
+
+                    for (const result of batchResults) {
+                        results.push(result);
+                        findingCounts[result.findingType] = (findingCounts[result.findingType] || 0) + 1;
+                        send('result', result);
                     }
 
-                    // Update cookie jar with response cookies
-                    cookieJar.update(resp.setCookies);
+                    // Adaptive throttling on rate-limit / WAF blocks.
+                    if (adaptiveThrottle) {
+                        const blockedInBatch = batchResults.filter(r => r.isRateLimited || r.isWafBlocked).length;
+                        if (blockedInBatch > 0) {
+                            adaptiveThrottleActivated = true;
+                            batchSize = 1;
+                            actualDelay = Math.min(Math.max(actualDelay * 2, 500), 5000);
+                        }
+                    }
 
-                    // Compute confidence score
-                    const matchResult = computeConfidence(
-                        { status: resp.status, body: resp.body, responseTime: resp.responseTime, location: resp.location },
-                        baselineProfile,
-                        successIndicators,
-                        failureIndicators,
-                        avgBaselineTime,
-                        responseTimeThreshold,
-                        customMatchRe,
-                        customNegativeRe,
-                        grepPatterns,
-                    );
+                    const matchCount = results.filter(r => r.match).length;
+                    const highCount = results.filter(r => r.confidenceLevel === 'HIGH').length;
+                    send('progress', {
+                        phase: 'scanning',
+                        message: `Tested ${results.length}/${attackPayloads.length} · ${matchCount} match(es)`,
+                        tested: results.length,
+                        total: attackPayloads.length,
+                        matchCount,
+                        highConfidenceCount: highCount,
+                        rateLimitedCount: results.filter(r => r.isRateLimited).length,
+                        wafBlockedCount: results.filter(r => r.isWafBlocked).length,
+                    });
 
-                    const snippet = resp.body.substring(0, 300).replace(/\s+/g, ' ').trim();
-                    const title = extractTitle(resp.body);
+                    // Stop early on a decisive finding (also avoids locking accounts).
+                    if (stopOnSuccess) {
+                        const decisive = batchResults.find(r =>
+                            r.findingType === 'login-success' ||
+                            r.findingType === 'mfa-required' ||
+                            r.findingType === 'password-change-required' ||
+                            r.findingType === 'account-locked');
+                        if (decisive) {
+                            stopReason = decisive.findingType;
+                            break;
+                        }
+                    }
 
-                    return {
-                        payload: attackPayload.rawPayload,
-                        payload2: attackPayload.rawPayload2,
-                        processedPayload: processedPassword,
-                        statusCode: resp.status,
-                        contentLength: resp.body.length,
-                        responseTime: resp.responseTime,
-                        redirectUrl: resp.location,
-                        match: matchResult.confidence >= 50,
-                        confidence: matchResult.confidence,
-                        confidenceLevel: matchResult.level,
-                        matchReason: matchResult.signals.join(' | ') || 'Same as baseline (no divergence)',
-                        matchSignals: matchResult.signals,
-                        responseSnippet: snippet,
-                        responseTitle: title || undefined,
-                        isRateLimited: matchResult.isRateLimited,
-                        isWafBlocked: matchResult.isWafBlocked,
-                        wafName: matchResult.wafName || undefined,
-                        grepExtracts: Object.keys(matchResult.grepExtracts).length > 0 ? matchResult.grepExtracts : undefined,
-                        setCookies: resp.setCookies.length > 0 ? resp.setCookies : undefined,
-                    } as IntruderResult;
-                } catch (e) {
-                    return {
-                        payload: attackPayload.rawPayload,
-                        payload2: attackPayload.rawPayload2,
-                        processedPayload: attackPayload.rawPayload,
-                        statusCode: 0,
-                        contentLength: 0,
-                        responseTime: 0,
-                        match: false,
-                        confidence: 0,
-                        confidenceLevel: 'NONE' as const,
-                        matchReason: `Request error: ${e instanceof Error ? e.message : 'unknown'}`,
-                        matchSignals: [],
-                        responseSnippet: '',
-                        isRateLimited: false,
-                        isWafBlocked: false,
-                    } as IntruderResult;
+                    if (i + batchSize < attackPayloads.length && actualDelay > 0) {
+                        const jitter = actualDelay * 0.3 * (Math.random() * 2 - 1);
+                        await new Promise(resolve => setTimeout(resolve, Math.max(0, actualDelay + jitter)));
+                    }
                 }
-            });
 
-            const batchResults = await Promise.all(batchPromises);
-            results.push(...batchResults);
+                // ── STEP 6: Compile stats ──
+                const highConfidence = results.filter(r => r.confidenceLevel === 'HIGH');
+                const mediumConfidence = results.filter(r => r.confidenceLevel === 'MEDIUM');
+                const lowConfidence = results.filter(r => r.confidenceLevel === 'LOW');
+                const matches = results.filter(r => r.match);
+                const responseTimes = results.filter(r => r.responseTime > 0).map(r => r.responseTime);
+                const avgResponseTime = responseTimes.length > 0
+                    ? responseTimes.reduce((a, b) => a + b, 0) / responseTimes.length
+                    : 0;
 
-            // Adaptive throttling: if we get rate-limited, slow down
-            if (adaptiveThrottle) {
-                const rateLimitedInBatch = batchResults.filter(r => r.isRateLimited || r.isWafBlocked).length;
-                if (rateLimitedInBatch > 0) {
-                    adaptiveThrottleActivated = true;
-                    batchSize = 1; // Drop to single-thread
-                    actualDelay = Math.min(actualDelay * 2, 5000); // Double delay
-                    console.log(`[Intruder] Adaptive throttle: concurrency=1, delay=${actualDelay}ms`);
-                }
-            }
+                const confidenceOrder: Record<IntruderResult['confidenceLevel'], number> = {
+                    HIGH: 0, MEDIUM: 1, LOW: 2, NONE: 3,
+                };
+                results.sort((a, b) => {
+                    if (a.match !== b.match) return a.match ? -1 : 1;
+                    if (confidenceOrder[a.confidenceLevel] !== confidenceOrder[b.confidenceLevel]) {
+                        return confidenceOrder[a.confidenceLevel] - confidenceOrder[b.confidenceLevel];
+                    }
+                    return b.confidence - a.confidence;
+                });
 
-            // Delay between batches with jitter
-            if (i + batchSize < attackPayloads.length) {
-                const jitter = actualDelay * 0.3 * (Math.random() * 2 - 1); // ±30%
-                await new Promise(r => setTimeout(r, Math.max(50, actualDelay + jitter)));
-            }
-        }
-
-        // ────────────────────────────────────────
-        // STEP 5: Compile results & statistics
-        // ────────────────────────────────────────
-        const highConfidence = results.filter(r => r.confidenceLevel === 'HIGH');
-        const mediumConfidence = results.filter(r => r.confidenceLevel === 'MEDIUM');
-        const matches = results.filter(r => r.match);
-        const rateLimited = results.filter(r => r.isRateLimited);
-        const wafBlocked = results.filter(r => r.isWafBlocked);
-        const responseTimes = results.filter(r => r.responseTime > 0).map(r => r.responseTime);
-        const avgResponseTime = responseTimes.length > 0 ? responseTimes.reduce((a, b) => a + b, 0) / responseTimes.length : 0;
-
-        console.log(`[Intruder] Complete: ${results.length} tested | HIGH: ${highConfidence.length} | MEDIUM: ${mediumConfidence.length} | Rate-limited: ${rateLimited.length} | WAF: ${wafBlocked.length}`);
-
-        return new Response(
-            JSON.stringify({
-                results,
-                stats: {
+                const stats: IntruderStats = {
                     totalTested: results.length,
+                    totalPlanned: attackPayloads.length,
+                    truncated,
                     matchCount: matches.length,
                     highConfidenceCount: highConfidence.length,
                     mediumConfidenceCount: mediumConfidence.length,
-                    rateLimitedCount: rateLimited.length,
-                    wafBlockedCount: wafBlocked.length,
+                    lowConfidenceCount: lowConfidence.length,
+                    rateLimitedCount: results.filter(r => r.isRateLimited).length,
+                    wafBlockedCount: results.filter(r => r.isWafBlocked).length,
+                    findingCounts,
                     baseline: {
                         status: baselineProfile.statusCode,
                         contentLength: baselineProfile.medianLength,
@@ -1297,21 +1840,34 @@ export const handler = async (req: Request): Promise<Response> => {
                         usernameField: actualUserField,
                         passwordField: actualPassField,
                         hasCsrf: !!actualCsrfField,
+                        isJsonEndpoint,
                     } : null,
                     wordlistSize: attackPayloads.length,
                     attackMode,
                     avgResponseTime: Math.round(avgResponseTime),
                     adaptiveThrottleActivated,
-                } as IntruderStats,
-            }),
-            { headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-        );
+                    elapsedMs: Date.now() - scanStartedAt,
+                    timedOut,
+                };
 
-    } catch (error) {
-        console.error('[Intruder] Error:', error);
-        return new Response(
-            JSON.stringify({ error: error instanceof Error ? error.message : 'Intruder attack failed' }),
-            { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-        );
-    }
+                console.log(`[Intruder] Complete: ${results.length} tested | matches ${matches.length} | HIGH ${highConfidence.length} | stop: ${stopReason || 'done'}`);
+
+                send('complete', { results, stats, stopReason: stopReason || undefined });
+            } catch (error) {
+                console.error('[Intruder] Error:', error);
+                send('error', { error: error instanceof Error ? error.message : 'Intruder attack failed' });
+            } finally {
+                try { controller.close(); } catch { /* already closed */ }
+            }
+        },
+    });
+
+    return new Response(stream, {
+        headers: {
+            ...corsHeaders,
+            'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-cache',
+            'Connection': 'keep-alive',
+        },
+    });
 };

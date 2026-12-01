@@ -1,4 +1,31 @@
 // test-403-intruder.mjs
+// Smoke-test both engines against a locally running server.
+// Both endpoints stream Server-Sent Events, so the helper collects the
+// `complete` event (or falls back to a JSON body).
+
+function parseSse(text) {
+    let complete = null;
+    let lastError = null;
+
+    for (const block of text.split('\n\n')) {
+        if (!block.trim()) continue;
+        const event = (block.match(/^event: (.+)$/m) || [])[1];
+        const dataLine = (block.match(/^data: (.+)$/m) || [])[1];
+        if (!event || !dataLine) continue;
+
+        try {
+            const data = JSON.parse(dataLine);
+            if (event === 'complete') complete = data;
+            if (event === 'error') lastError = data.error || 'Unknown stream error';
+        } catch {
+            // ignore malformed event
+        }
+    }
+
+    if (!complete && lastError) throw new Error(lastError);
+    return complete;
+}
+
 async function testPhase(name, url, body, timeoutMs = 60000) {
     const start = Date.now();
     console.log(`\n[${name}] Starting...`);
@@ -9,7 +36,13 @@ async function testPhase(name, url, body, timeoutMs = 60000) {
             body: JSON.stringify(body),
             signal: AbortSignal.timeout(timeoutMs),
         });
-        const data = await res.json();
+
+        const contentType = res.headers.get('content-type') || '';
+        const text = await res.text();
+        const data = contentType.includes('text/event-stream')
+            ? parseSse(text)
+            : JSON.parse(text);
+
         const elapsed = ((Date.now() - start) / 1000).toFixed(1);
         console.log(`[${name}] ✅ Status: ${res.status} | Time: ${elapsed}s`);
         return data;
@@ -27,7 +60,7 @@ async function run() {
     const bypassData = await testPhase('403-BYPASS', `${BASE}/bypass-403`, {
         domain: 'example.com',
         targetPath: '/admin',
-        originalStatus: 403
+        originalStatus: 403,
     }, 90000);
 
     if (bypassData?.stats) {
@@ -41,12 +74,13 @@ async function run() {
         username: 'admin',
         payloadMode: 'passwords',
         autoDetect: false,
-        payloads: ['admin', 'password', '123456'] // keep small for test
+        payloads: ['admin', 'password', '123456'], // keep small for test
     }, 90000);
 
     if (intruderData?.stats) {
         console.log(`  Tests run: ${intruderData.stats.totalTested}`);
         console.log(`  Matches found: ${intruderData.stats.matchCount}`);
+        console.log(`  Findings: ${JSON.stringify(intruderData.stats.findingCounts)}`);
     }
 }
 

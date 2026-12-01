@@ -34,8 +34,35 @@ export default async function (req: VercelRequest, res: VercelResponse) {
             }
         });
 
-        const text = await webRes.text();
-        res.send(text);
+        // Stream SSE responses (login intruder now reports progress live).
+        const contentType = webRes.headers.get('content-type') || '';
+        if (contentType.includes('text/event-stream') && webRes.body) {
+            res.setHeader('X-Accel-Buffering', 'no');
+            res.setHeader('Cache-Control', 'no-cache');
+            res.setHeader('Connection', 'keep-alive');
+
+            const reader = webRes.body.getReader();
+            const decoder = new TextDecoder();
+
+            try {
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    const chunk = decoder.decode(value, { stream: true });
+                    res.write(chunk);
+                    if (typeof (res as any).flush === 'function') {
+                        (res as any).flush();
+                    }
+                }
+            } catch (streamError) {
+                console.error('Stream error:', streamError);
+            } finally {
+                res.end();
+            }
+        } else {
+            const text = await webRes.text();
+            res.send(text);
+        }
     } catch (error: any) {
         console.error('Error in login-intruder:', error?.message || error);
         if (!res.headersSent) {
