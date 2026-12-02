@@ -33,6 +33,8 @@ interface BypassStats {
     highConfidence?: number;
     mediumConfidence?: number;
     lowConfidence?: number;
+    falsePositivesFiltered?: number;
+    controlProbes?: number;
     categories: {
         headerInjection: number;
         pathManipulation: number;
@@ -63,6 +65,11 @@ const categoryColors: Record<string, string> = {
     'Sub-path Fuzzing': 'text-sky-300 bg-sky-400/10 border-sky-400/20',
     'Multi-Header Combo': 'text-purple-400 bg-purple-500/10 border-purple-500/20',
     'Cache Busting': 'text-teal-300 bg-teal-400/10 border-teal-400/20',
+    'Mid-path Injection': 'text-orange-300 bg-orange-400/10 border-orange-400/20',
+    'Case Flipping': 'text-amber-200 bg-amber-300/10 border-amber-300/20',
+    'Bug Bounty Tips': 'text-lime-300 bg-lime-400/10 border-lime-400/20',
+    'Header Duplication': 'text-violet-300 bg-violet-400/10 border-violet-400/20',
+    'Absolute URI': 'text-sky-200 bg-sky-300/10 border-sky-300/20',
 };
 
 export function BypassPanel() {
@@ -483,6 +490,12 @@ export function BypassPanel() {
                         <div className="text-2xl font-black text-indigo-400 font-mono drop-shadow-[0_0_8px_rgba(99,102,241,0.3)]">{formatTime(elapsedTime)}</div>
                         <div className="text-[10px] text-muted-foreground font-semibold uppercase tracking-widest mt-1">Duration</div>
                     </div>
+                </div>
+            )}
+
+            {!isRunning && stats && (stats.falsePositivesFiltered ?? 0) > 0 && (
+                <div className="text-[10px] text-muted-foreground text-center -mt-1">
+                    {stats.falsePositivesFiltered} catch-all response{(stats.falsePositivesFiltered ?? 0) === 1 ? '' : 's'} filtered by control probes
                 </div>
             )}
 
