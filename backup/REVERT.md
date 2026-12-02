@@ -12,6 +12,7 @@ imported by the app at runtime.
 | Scan accuracy (admin/files/AI) | `85d4cca` | `4610eb1` |
 | Recon accuracy (tech/wordlist/files) | `e9642ef` | `066c522` |
 | 403 accuracy (control probes) | `f1f69a3` | `09226a7` |
+| Whole-site recon (crawl/tech/paths) | `2572b67` | `3b4620e` |
 
 ## Baseline (403 bypasser & login intruder)
 
@@ -61,6 +62,41 @@ To revert **only** the 403-accuracy change after it has been committed:
 git revert --no-edit 09226a7
 ```
 
+## Baseline (whole-site recon)
+
+| Item | Value |
+| --- | --- |
+| Baseline commit | `2572b67` — *docs(backup): record 403-accuracy change set and harness commands* |
+| Improvement commit | `3b4620e` — *feat(scan): whole-site crawl, Wappalyzer signatures, curated recon paths* |
+| Verification harness | `scripts/e2e-recon-accuracy.ts` (21 checks, 5 mock origins) |
+| New data files | `server/src/lib/recon-data.ts`, `server/src/lib/tech-signatures.ts` |
+
+What this change set adds:
+
+- **Whole-site crawl** in `deep-intel.ts`: `robots.txt`, `sitemap.xml` (plus
+  sitemap indexes and WordPress/Ghost alternates), `.well-known/security.txt`,
+  a shallow same-origin link crawl (8 pages), and up to 20 JS bundles. It now
+  returns `discoveredPaths`, `adminCandidates`, `fileCandidates`, `robotsPaths`
+  and `sitemapPaths`, and runs in **all three scan modes** (admin, files, both).
+- **Wappalyzer signature layer** in `fingerprint-tech.ts`: 117 technology
+  fingerprints derived from `enthec/webappanalyzer`, accepted only with one
+  strong signal (header / cookie / generator meta) or two independent weak
+  signals (markup + script path). Marketing copy cannot trigger a detection.
+- **Curated recon data** in `recon-data.ts`: tiered admin paths, 332 sensitive
+  file definitions with content proofs, and technology path sets — built from
+  SecLists, nuclei-templates and CMS default layouts.
+- **Files mode** now consumes the crawl output as `additionalPaths`, scans
+  severity-first, has a baseline time budget, and treats directory listings as
+  real findings.
+- **Admin scanner** now accepts directory listings (`Index of /`) as evidence
+  and refuses to promote a client-rendered SPA shell to an admin panel.
+
+To revert **only** the whole-site recon change after it has been committed:
+
+```powershell
+git revert --no-edit 3b4620e
+```
+
 To revert everything to the original v4.1 baseline (destructive):
 
 ```powershell
@@ -77,6 +113,10 @@ accuracy (`4610eb1`) improvements in place.
 
 `git revert 09226a7` reverts only the 403-accuracy change (control probes,
 extra techniques, harness) and keeps the earlier 403 engine rebuild.
+
+`git revert 3b4620e` reverts only the whole-site recon change (crawl, signature
+layer, curated data, files-mode wiring, recon harness) and keeps all earlier
+accuracy work.
 
 The snapshot files are byte-for-byte copies of the baseline versions. They were
 verified with SHA-256 before any edits.
@@ -158,7 +198,15 @@ $env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-403-bypass.ts
 
 # Scan accuracy: admin finder, sensitive files, tech fingerprint, wordlists (30 checks)
 $env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-scan-accuracy.ts
+
+# Recon accuracy: crawl, Wappalyzer signatures, wordlist data, dir listing (21 checks)
+$env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-recon-accuracy.ts
 ```
+
+A recon-accuracy run must detect WordPress/Next.js/ASP.NET from real structural
+signals, must **not** detect a CMS from marketing copy, must find the robots,
+sitemap and JS endpoints, must count a directory listing as a finding, and must
+**not** report an empty SPA shell as an admin panel.
 
 A 403-accuracy run must show `A found real bypasses`, all technique checks
 passing, and **zero** successes for the catch-all, login-wall and soft-404
