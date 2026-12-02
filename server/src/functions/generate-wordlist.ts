@@ -1,5 +1,10 @@
 
 import { callAI, extractJSON } from '../ai-provider.js';
+import {
+  ADMIN_PATHS,
+  EXTRA_SENSITIVE_PATHS,
+  techPathsFor,
+} from '../lib/recon-data.js';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -520,10 +525,16 @@ export const handler = async (req: Request): Promise<Response> => {
     console.log(`[AuthHunt] Generating unlimited adaptive wordlist for: ${domain}`);
 
     // PHASE 1: Static baseline paths (always included)
-    let tier1Paths = [...staticTier1];
-    let tier2Paths = [...staticTier2];
-    let tier3Paths = [...staticTier3];
-    let tier4Paths = [...sensitiveFilePaths];
+    // The curated recon set (built from SecLists, nuclei-templates and CMS
+    // default layouts) is merged in so the scanner always covers the paths that
+    // actually answer in the wild, even when the AI provider is unavailable.
+    let tier1Paths = [...staticTier1, ...ADMIN_PATHS.high];
+    let tier2Paths = [...staticTier2, ...ADMIN_PATHS.medium];
+    let tier3Paths = [...staticTier3, ...ADMIN_PATHS.low];
+    let tier4Paths = [
+      ...sensitiveFilePaths,
+      ...EXTRA_SENSITIVE_PATHS.map(p => p.path),
+    ];
 
     // PHASE 2: Technology-driven expansion (MANDATORY)
     const detectedTechs: string[] = [];
@@ -549,6 +560,29 @@ export const handler = async (req: Request): Promise<Response> => {
           tier2Paths.push(...techPaths.medium);
           tier3Paths.push(...techPaths.low);
         }
+      }
+
+      // Long-tail expansion: every detected technology (including the signature
+      // layer's stack) gets its curated admin/config/backup path set.
+      const stackNames = new Set<string>();
+      for (const tech of (techFingerprint.detectedStack || [])) {
+        if (tech && typeof tech.name === 'string') stackNames.add(tech.name);
+      }
+      for (const tech of (techFingerprint.technologies || [])) {
+        if (typeof tech === 'string') stackNames.add(tech);
+      }
+      for (const primary of [techFingerprint.cms, techFingerprint.framework, techFingerprint.server, techFingerprint.backend]) {
+        if (typeof primary === 'string' && primary) stackNames.add(primary);
+      }
+
+      for (const name of stackNames) {
+        const paths = techPathsFor(name);
+        if (!paths) continue;
+        const norm = normalizeTech(name);
+        if (norm && !detectedTechs.includes(norm)) detectedTechs.push(norm);
+        tier1Paths.push(...paths.high);
+        tier2Paths.push(...paths.medium);
+        tier3Paths.push(...paths.low);
       }
 
       console.log(`[AuthHunt] Tech-based expansion: ${detectedTechs.join(', ') || 'none detected'}`);

@@ -998,10 +998,26 @@ function calculateConfidence(
     const lowerHtml = html.toLowerCase();
     const hasRealContent = html.length > 200;
     const isGenericPage = lowerHtml.includes('welcome') && !lowerHtml.includes('admin') && !loginIndicators.hasPasswordField;
-    const isDefaultPage = lowerHtml.includes('it works!') || lowerHtml.includes('default page') || lowerHtml.includes('index of /');
+    // Directory listings ("Index of /") are real information disclosure. They
+    // must not be lumped in with default "It works!" pages.
+    const isDirectoryListing =
+      /<title[^>]*>\s*index of\s*\/?/i.test(html) ||
+      /<h1[^>]*>\s*index of\s*\/?/i.test(html) ||
+      /directory listing for/i.test(html);
+    const isDefaultPage = lowerHtml.includes('it works!') || lowerHtml.includes('default page') || (lowerHtml.includes('index of /') && !isDirectoryListing);
+    // A client-rendered SPA shell proves nothing server-side: every route can
+    // return the same empty <div id="root">. Keep it at very low confidence
+    // instead of reporting it as an admin panel.
+    const isSpaShell =
+      !isDirectoryListing &&
+      !loginIndicators.hasPasswordField &&
+      html.length < 2500 &&
+      /<div[^>]+id\s*=\s*["'](?:root|app|__next|___gatsby)["'][^>]*>\s*<\/div>/i.test(html) &&
+      /<script[^>]+src\s*=/i.test(html);
 
-    // Reject generic/default pages that return 200 for everything
-    if (isDefaultPage || (!hasRealContent && !loginIndicators.hasPasswordField)) {
+    // Reject generic/default pages that return 200 for everything. Directory
+    // listings are exempt: they are small but are real information disclosure.
+    if (isDefaultPage || (!hasRealContent && !loginIndicators.hasPasswordField && !isDirectoryListing)) {
       return {
         score: 2, reason: 'Generic/default 200 page — not admin', isValidAdmin: false,
         statusBehavior: '200 (Generic)', rfcClassification, verificationSteps: [...verificationSteps, 'Step 6a — REJECTED: Generic/default content'],
@@ -1046,6 +1062,22 @@ function calculateConfidence(
         reasons.push(`Non-HTML MIME: ${contentType}`);
         category = 'file';
       }
+    }
+
+    if (isDirectoryListing && (scanMode === 'files' || scanMode === 'both')) {
+      score += 55;
+      reasons.push('Directory listing exposed ("Index of /")');
+      category = 'file';
+      statusBehavior += ' (Directory Listing)';
+      verificationSteps.push('Step 6d — Directory listing detected: files and directory names are readable');
+    }
+
+    if (isSpaShell) {
+      // Do not inflate confidence for a generic client-rendered shell.
+      score = Math.min(score, 8);
+      reasons.push('Client-rendered SPA shell (no server-side admin proof)');
+      statusBehavior += ' (SPA Shell)';
+      verificationSteps.push('Step 6e — SPA shell only: no login form or admin content in the HTML');
     }
   } else if (finalStatus === 401) {
     score += 40;
@@ -1174,6 +1206,7 @@ function calculateConfidence(
     result.hasAuthHeader,
     redirectsToAuth && !catchAllAuth,
     has303,
+    (scanMode !== 'admin') && /<title[^>]*>\s*index of\s*\//i.test(html),
   ].filter(Boolean).length;
 
   verificationSteps.push(`Step 7 — Strong signals: ${strongSignals}, Score: ${score}`);

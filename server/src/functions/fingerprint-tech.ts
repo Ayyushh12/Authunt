@@ -1,5 +1,8 @@
 
 
+import { TECH_SIGNATURES } from '../lib/tech-signatures.js';
+import { techPathsFor } from '../lib/recon-data.js';
+
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'authorization, content-type',
@@ -30,6 +33,128 @@ interface TechFingerprint {
   recommendedPaths: string[];
   // v4: Per-technology evidence
   detectedStack: DetectedTechnology[];
+}
+
+// ============================================================
+// SIGNATURE LAYER — Wappalyzer-derived fingerprints
+// ============================================================
+// The hand-written rules below only cover the most common stacks. This layer
+// adds the long tail using real fingerprints (headers, cookies, generator meta
+// tags, script paths, markup structure) from the Wappalyzer dataset.
+//
+// False-positive control is the whole point: a bare keyword in marketing copy
+// must never produce a detection. A signature is accepted only when it has
+//   • at least one *strong* signal (HTTP header, cookie name, generator meta), or
+//   • two independent *weak* signals (markup + script path) for CMS/frameworks.
+// Header and cookie evidence cannot be faked by page content, which is why a
+// single strong signal is enough.
+function applySignatureLayer(
+  html: string,
+  headers: Record<string, string>,
+  cookies: string,
+  detectedStack: DetectedTechnology[]
+): void {
+  if (!html && Object.keys(headers).length === 0) return;
+
+  const headerValues: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) headerValues[k.toLowerCase()] = String(v);
+
+  // Cookie names (Wappalyzer cookie patterns are regexes, not literal names).
+  const cookieNames: string[] = [];
+  const rawCookie = `${cookies || ''}; ${headerValues['set-cookie'] || ''}`;
+  for (const part of rawCookie.split(/[;,]/)) {
+    const name = part.split('=')[0]?.trim();
+    if (name && name.length < 80) cookieNames.push(name);
+  }
+
+  // Meta tags: <meta name="generator" content="WordPress 6.4">.
+  const metaTags: Array<{ name: string; content: string }> = [];
+  const metaRe = /<meta\b[^>]*>/gi;
+  let metaMatch: RegExpExecArray | null;
+  while ((metaMatch = metaRe.exec(html))) {
+    const tag = metaMatch[0];
+    const nameM = tag.match(/\b(?:name|property)\s*=\s*["']([^"']+)["']/i);
+    const contentM = tag.match(/\bcontent\s*=\s*["']([^"']*)["']/i);
+    if (nameM) metaTags.push({ name: nameM[1].toLowerCase(), content: contentM?.[1] || '' });
+  }
+
+  const safeTest = (pattern: string, value: string): boolean => {
+    try { return new RegExp(pattern, 'i').test(value); } catch { return false; }
+  };
+  const normalize = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+  const seenNames: string[] = detectedStack.map(t => normalize(t.name));
+
+  for (const sig of TECH_SIGNATURES) {
+    const sigNorm = normalize(sig.name);
+    // Avoid near-duplicate labels ("Apache" vs "Apache HTTP Server").
+    const duplicate = seenNames.some(existing =>
+      existing === sigNorm ||
+      (sigNorm.length >= 5 && existing.length >= 5 && (existing.includes(sigNorm) || sigNorm.includes(existing)))
+    );
+    if (duplicate) continue;
+
+    const evidence: TechEvidence[] = [];
+    let strong = 0;
+    let weak = 0;
+
+    for (const [hname, pattern] of sig.headers || []) {
+      const value = headerValues[hname.toLowerCase()];
+      if (value && safeTest(pattern, value)) {
+        strong++;
+        evidence.push({ signal: `${hname} header`, source: 'header', detail: `${hname}: ${value.slice(0, 90)}` });
+      }
+    }
+
+    for (const pattern of sig.cookies || []) {
+      const found = cookieNames.find(name => safeTest(pattern, name));
+      if (found) {
+        strong++;
+        evidence.push({ signal: 'Cookie', source: 'cookie', detail: `Cookie "${found}" matches /${pattern}/` });
+      }
+    }
+
+    for (const [mname, mpattern] of sig.meta || []) {
+      const tag = metaTags.find(t => t.name === mname);
+      if (!tag) continue;
+      if (!mpattern || safeTest(mpattern, tag.content)) {
+        strong++;
+        evidence.push({ signal: `<meta name="${mname}">`, source: 'html', detail: `content="${tag.content.slice(0, 90)}"` });
+      }
+    }
+
+    for (const pattern of sig.html || []) {
+      if (safeTest(pattern, html)) {
+        weak++;
+        evidence.push({ signal: 'HTML structure', source: 'html', detail: `matched /${pattern.slice(0, 90)}/` });
+      }
+    }
+
+    for (const pattern of sig.scripts || []) {
+      if (safeTest(pattern, html)) {
+        weak++;
+        evidence.push({ signal: 'Script reference', source: 'js', detail: `matched /${pattern.slice(0, 90)}/` });
+      }
+    }
+
+    let confidence = 0;
+    if (strong >= 1) {
+      confidence = Math.min(98, 78 + strong * 5 + Math.min(weak, 3) * 2);
+    } else if (weak >= 2 && (sig.category === 'cms' || sig.category === 'framework')) {
+      // Pure markup matches are weaker, so require two independent ones.
+      confidence = Math.min(75, 52 + weak * 4);
+    } else {
+      continue;
+    }
+
+    detectedStack.push({
+      name: sig.name,
+      confidence,
+      category: sig.category,
+      evidence: evidence.slice(0, 6),
+    });
+    seenNames.push(sigNorm);
+  }
 }
 
 // ============================================================
@@ -486,6 +611,30 @@ function detectTechnologies(html: string, headers: Record<string, string>, cooki
     }
   }
 
+  // ── SIGNATURE LAYER (long-tail technologies) ──
+  applySignatureLayer(html, headers, cookies, detectedStack);
+
+  // Fill in primary labels from the signature layer when the hand-written
+  // rules found nothing. This keeps the UI's Server/Backend/CMS fields honest
+  // while the full detectedStack carries the detail.
+  if (!server) {
+    const serverTech = detectedStack
+      .filter(t => t.category === 'server')
+      .sort((a, b) => b.confidence - a.confidence)[0];
+    if (serverTech) server = serverTech.name;
+  }
+  if (!backend) {
+    const languageAliases: Record<string, string> = {
+      php: 'PHP', 'ruby': 'Ruby', 'python': 'Python', 'java': 'Java',
+      'node.js': 'Node.js', 'nodejs': 'Node.js', 'asp.net': 'ASP.NET',
+      'c#': 'ASP.NET', 'go': 'Go', 'golang': 'Go', 'perl': 'Perl',
+    };
+    const langTech = detectedStack
+      .filter(t => t.category === 'language')
+      .sort((a, b) => b.confidence - a.confidence)[0];
+    if (langTech) backend = languageAliases[langTech.name.toLowerCase()] || langTech.name;
+  }
+
   // ── RESOLVE PRIMARY CMS / FRAMEWORK BY STRONGEST EVIDENCE ──
   // A weak keyword match must never outrank a strong structural match (e.g.
   // "Magento" mentioned on vercel.com must not beat a confirmed Next.js).
@@ -575,6 +724,26 @@ function generateAdaptiveWordlist(fingerprint: TechFingerprint): {
 
   if (fingerprint.adminFramework === 'cPanel') {
     high.push('/cpanel', '/webmail');
+  }
+
+  // Long-tail technology coverage: pull the researched path set for every
+  // detected technology (including the signature layer), not just the four
+  // primary labels. This is what makes e.g. Strapi, Umbraco, Sitecore, TYPO3,
+  // Grafana or Keycloak actually discoverable.
+  const stackNames = new Set<string>();
+  for (const tech of fingerprint.detectedStack || []) stackNames.add(tech.name);
+  for (const tech of fingerprint.technologies || []) stackNames.add(tech);
+  if (fingerprint.cms) stackNames.add(fingerprint.cms);
+  if (fingerprint.framework) stackNames.add(fingerprint.framework);
+  if (fingerprint.server) stackNames.add(fingerprint.server);
+  if (fingerprint.backend) stackNames.add(fingerprint.backend);
+
+  for (const name of stackNames) {
+    const paths = techPathsFor(name);
+    if (!paths) continue;
+    high.push(...paths.high);
+    medium.push(...paths.medium);
+    low.push(...paths.low);
   }
 
   fingerprint.recommendedPaths.forEach(path => {

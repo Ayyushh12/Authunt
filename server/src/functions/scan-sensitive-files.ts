@@ -1,5 +1,7 @@
 
 
+import { EXTRA_SENSITIVE_PATHS } from '../lib/recon-data.js';
+
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'authorization, content-type',
@@ -596,6 +598,23 @@ function validateContent(
     steps.push(`✓ ${label}`);
   };
 
+  // Directory listings are genuine information disclosure: they expose file
+  // names (and often backups/dumps) even though the body is HTML. Only accept
+  // them for paths that are explicitly directories.
+  const isDirectoryListing =
+    /<title[^>]*>\s*index of\s*\/?/i.test(body) ||
+    /<h1[^>]*>\s*index of\s*\/?/i.test(body) ||
+    /directory listing for/i.test(body);
+  if (isDirectoryListing && fileInfo.path.endsWith('/')) {
+    return {
+      valid: true,
+      score: 70,
+      reason: 'Directory listing exposed (file names readable)',
+      steps: [...steps, '✓ "Index of /" directory listing detected'],
+      method: 'directory-listing',
+    };
+  }
+
   // Hard reject: HTML pages for file types that must never be HTML.
   const htmlAllowed = /(phpinfo|server-status|server-info|actuator|graphiql|graphql|swagger|api-docs|redoc|elmah|trace\.axd|_debugbar|_profiler|debug\/pprof|phpmyadmin|\/pma\/|adminer|manager\/html|_cat\/|_cluster\/)/i.test(fileInfo.path);
   if (html && !htmlAllowed) {
@@ -1135,14 +1154,17 @@ export const handler = async (req: Request): Promise<Response> => {
               `/authunt-missing-${Math.random().toString(36).slice(2)}/probe.json`,
             ];
             const baselineUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+            const baselineDeadline = Date.now() + 12000;
 
-            for (const rp of randomPaths) {
+            baselineProbe: for (const rp of randomPaths) {
+              if (Date.now() > baselineDeadline) break;
               for (const scheme of ['https', 'http'] as const) {
+                if (Date.now() > baselineDeadline) break baselineProbe;
                 try {
                   const resp = await fetch(`${scheme}://${domain}${rp}`, {
                     method: 'GET',
                     redirect: 'manual',
-                    signal: AbortSignal.timeout(10000),
+                    signal: AbortSignal.timeout(5000),
                     headers: { 'User-Agent': baselineUa, 'Cache-Control': 'no-cache' },
                   });
                   const location = resp.headers.get('location');
@@ -1215,7 +1237,20 @@ export const handler = async (req: Request): Promise<Response> => {
             { path: `/old/${domainName}.zip`, category: 'backup', severity: 'high', minSize: 1000 },
           ];
 
-          let pathsToScan = [...sensitiveFilePaths, ...dynamicPaths];
+          let pathsToScan = [
+            ...sensitiveFilePaths,
+            ...EXTRA_SENSITIVE_PATHS.map(p => ({
+              path: p.path,
+              category: p.category,
+              severity: p.severity,
+              expectedMime: p.expectedMime,
+              minEntropy: p.minEntropy,
+              keywords: p.keywords,
+              minSize: p.minSize,
+              maxSize: p.maxSize,
+            })),
+            ...dynamicPaths,
+          ];
 
           const seenPaths = new Set<string>();
           pathsToScan = pathsToScan.filter(p => {
@@ -1260,15 +1295,24 @@ export const handler = async (req: Request): Promise<Response> => {
             });
           }
 
+          // Highest-value paths are scanned first, so if the wall-clock budget
+          // is hit the critical credential/database/config probes are already
+          // done. Without this, a budget cut-off would silently skip the very
+          // files that matter most.
+          const severityRank: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
+          pathsToScan.sort((a, b) =>
+            (severityRank[a.severity] ?? 3) - (severityRank[b.severity] ?? 3)
+          );
+
           send('progress', { phase: 'scanning', tested: 0, total: pathsToScan.length, found: 0, message: `Scanning ${pathsToScan.length} file paths...` });
 
           // ── STEP 3: Scan in batches with live streaming ──
           const results: SensitiveFileResult[] = [];
-          const batchSize = 20; // Reduced from 60 for reliability
+          const batchSize = 30;
           let scannedCount = 0;
           // Hard wall-clock budget so the SSE stream always reaches `complete`
           // before the serverless function is killed.
-          const scanDeadline = Date.now() + 38000;
+          const scanDeadline = Date.now() + 42000;
 
           for (let i = 0; i < pathsToScan.length; i += batchSize) {
             if (Date.now() > scanDeadline) {

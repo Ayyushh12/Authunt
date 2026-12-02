@@ -483,14 +483,21 @@ export function useScan() {
       }
 
       // ─── PHASE 5: Deep Intelligence Mode ────────────────────
+      // Runs in every mode: even a files-only scan needs the site's real
+      // directories (from robots, sitemaps, links and JS) so it does not rely
+      // on a static wordlist alone.
       let deepIntel: DeepIntelResult | null = null;
       let intelPathsScanned = 0;
 
-      if (scanMode === 'admin' || scanMode === 'both') {
+      {
         addLog('', 'info');
-        setState(prev => ({ ...prev, status: 'intel', progress: 55 }));
-        addLog('[PHASE 5] Deep Intelligence Mining', 'intel');
+        setState(prev => ({ ...prev, status: 'intel', progress: scanMode === 'files' ? 32 : 55 }));
+        const intelPhaseLabel = scanMode === 'files'
+          ? '[PHASE 3] Deep Intelligence Mining'
+          : '[PHASE 5] Deep Intelligence Mining';
+        addLog(intelPhaseLabel, 'intel');
         addLog('─'.repeat(56), 'info');
+        addLog('[CRAWL] robots.txt, sitemap.xml, security.txt, same-origin links...', 'intel');
         addLog('[JS] Parsing JavaScript files for hidden endpoints...', 'js');
         addLog('[RECURSIVE] Analyzing validated paths for expansion...', 'recursive');
 
@@ -511,17 +518,22 @@ export function useScan() {
 
             addLog(`[JS] ${intelData.stats.jsFilesParsed} scripts parsed`, 'js');
             addLog(`[AI] ${intelData.stats.endpointsExtracted} endpoints extracted`, 'intel');
+            addLog(`[CRAWL] ${intelData.stats.pagesCrawled ?? 0} pages crawled, ${intelData.stats.discoveredPaths ?? 0} real paths discovered`, 'intel');
             addLog(`[RECURSIVE] ${intelData.recursiveExpansions?.length || 0} expansion paths`, 'recursive');
             addLog(`[FILES] ${intelData.stats.backupVariantsGenerated} backup/config variants`, 'sensitive');
 
-            // Scan extracted intel paths
-            const intelPaths = [
+            // Scan the crawl output too, not just JS-mined endpoints: real
+            // links, robots rules, sitemap URLs and admin candidates are the
+            // highest-signal paths a site can expose.
+            const intelPaths = [...new Set([
+              ...(intelData.adminCandidates || []),
+              ...(intelData.discoveredPaths || []),
               ...(intelData.extractedEndpoints || []),
               ...(intelData.hiddenPaths || []),
               ...(intelData.apiRoutes || []),
-            ].slice(0, 100);
+            ])].slice(0, 150);
 
-            if (intelPaths.length > 0 && !isAbortedRef.current) {
+            if (intelPaths.length > 0 && !isAbortedRef.current && (scanMode === 'admin' || scanMode === 'both')) {
               addLog(`[REQUEST] Scanning ${intelPaths.length} intelligence-extracted paths...`, 'request');
 
               for (let i = 0; i < intelPaths.length; i += batchSize) {
@@ -596,6 +608,23 @@ export function useScan() {
 
           if (additionalPaths.length > 0) {
             addLog(`[WORDLIST] ${additionalPaths.length} paths from bundled wordlists (logs, backups, sensitive, cgi, paths)`, 'intel');
+          }
+        }
+
+        // Feed the crawl output into the file scanner. These are paths the site
+        // itself exposed (sitemap, robots, links, JS, comments) plus generated
+        // backup/config variants — far higher signal than a generic wordlist.
+        if (deepIntel) {
+          const siteDiscovered = [
+            ...(deepIntel.fileCandidates || []),
+            ...(deepIntel.backupVariants || []),
+            ...(deepIntel.configVariants || []),
+            ...(deepIntel.discoveredPaths || []).filter(p => !/\.(?:css|js|mjs|png|jpe?g|gif|svg|webp|avif|ico|woff2?|ttf|eot|map|mp4|webm|mp3|wav)$/i.test(p)),
+          ];
+          const uniqueDiscovered = [...new Set(siteDiscovered)].slice(0, 400);
+          if (uniqueDiscovered.length > 0) {
+            additionalPaths.push(...uniqueDiscovered);
+            addLog(`[CRAWL] ${uniqueDiscovered.length} site-discovered paths added to file scan`, 'intel');
           }
         }
 

@@ -82,6 +82,12 @@ export interface DeepIntelResult {
   internalLinks: string[];
   backupVariants: string[];
   configVariants: string[];
+  discoveredPaths: string[];
+  adminCandidates: string[];
+  fileCandidates: string[];
+  robotsPaths: string[];
+  sitemapPaths: string[];
+  securityTxt: string | null;
   recursiveExpansions: string[];
   totalIntelPaths: number;
   stats: {
@@ -89,6 +95,8 @@ export interface DeepIntelResult {
     endpointsExtracted: number;
     backupVariantsGenerated: number;
     apiRoutesFound: number;
+    pagesCrawled: number;
+    discoveredPaths: number;
   };
 }
 

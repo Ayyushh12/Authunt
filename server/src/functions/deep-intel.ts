@@ -13,11 +13,21 @@ interface IntelResult {
   internalLinks: string[];
   backupVariants: string[];
   configVariants: string[];
+  // Whole-site crawl output, used to feed both the admin scanner and the
+  // sensitive-file scanner with paths that actually exist on the target.
+  discoveredPaths: string[];
+  adminCandidates: string[];
+  fileCandidates: string[];
+  robotsPaths: string[];
+  sitemapPaths: string[];
+  securityTxt: string | null;
   stats: {
     jsFilesParsed: number;
     endpointsExtracted: number;
     backupVariantsGenerated: number;
     apiRoutesFound: number;
+    pagesCrawled: number;
+    discoveredPaths: number;
   };
 }
 
@@ -182,6 +192,100 @@ function extractInternalLinks(html: string, domain: string): string[] {
   return [...new Set(links)].filter(l => l.length > 1 && l.length < 100);
 }
 
+// ── Whole-site crawl helpers ─────────────────────────────────────────────
+const ASSET_EXT = /\.(?:css|js|mjs|png|jpe?g|gif|svg|webp|avif|ico|woff2?|ttf|eot|map|mp4|webm|mp3|wav|pdf|zip|gz|tar|rar|7z)$/i;
+
+function normaliseHost(host: string): string {
+  return host
+    .replace(/:\d+$/, '')
+    .replace(/^www\./i, '')
+    .toLowerCase();
+}
+
+/** Convert an absolute or relative URL to a same-origin path, or null. */
+function sameOriginPath(candidate: string, domain: string): string | null {
+  try {
+    const url = new URL(candidate, `https://${domain}`);
+    if (normaliseHost(url.hostname) !== normaliseHost(domain)) return null;
+    const pathname = url.pathname;
+    if (!pathname.startsWith('/')) return null;
+    return pathname;
+  } catch {
+    return null;
+  }
+}
+
+function isUsefulPath(pathname: string): boolean {
+  if (!pathname || pathname.length > 160) return false;
+  if (ASSET_EXT.test(pathname)) return false;
+  if (pathname === '/' || pathname === '') return false;
+  if (pathname.startsWith('/cdn-cgi/')) return false;
+  return true;
+}
+
+/** Extract <loc> entries from a sitemap (or sitemap index). */
+function parseSitemap(xml: string, domain: string): { paths: string[]; sitemaps: string[] } {
+  const paths: string[] = [];
+  const sitemaps: string[] = [];
+  const locRe = /<loc>\s*([^<\s]+)\s*<\/loc>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = locRe.exec(xml))) {
+    const loc = match[1].trim();
+    if (/\.xml(?:\.gz)?$/i.test(loc) || /sitemap/i.test(loc)) {
+      sitemaps.push(loc);
+      continue;
+    }
+    const pathname = sameOriginPath(loc, domain);
+    if (pathname && isUsefulPath(pathname)) paths.push(pathname);
+  }
+  return { paths, sitemaps };
+}
+
+/** Extract concrete Allow/Disallow paths from robots.txt. */
+function parseRobots(txt: string, domain: string): string[] {
+  const paths: string[] = [];
+  const ruleRe = /^(?:Disallow|Allow)\s*:\s*(\S+)/gim;
+  let match: RegExpExecArray | null;
+  while ((match = ruleRe.exec(txt))) {
+    let value = match[1].trim();
+    if (!value || value === '/' || value === '*') continue;
+    if (value.includes('*') || value.includes('$') || value.includes('?')) continue;
+    if (!value.startsWith('/')) value = `/${value}`;
+    const pathname = sameOriginPath(value, domain);
+    if (pathname && isUsefulPath(pathname)) paths.push(pathname);
+  }
+  return [...new Set(paths)].slice(0, 120);
+}
+
+async function fetchText(url: string, timeoutMs: number = 9000): Promise<string | null> {
+  const attempt = async (target: string): Promise<string | null> => {
+    try {
+      const res = await fetch(target, {
+        redirect: 'follow',
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          'Accept': 'text/html,application/xml,text/plain,*/*;q=0.8',
+        },
+      });
+      if (!res.ok) {
+        try { await res.text(); } catch { /* consume */ }
+        return null;
+      }
+      const text = await res.text();
+      return text.slice(0, 800_000);
+    } catch {
+      return null;
+    }
+  };
+
+  const httpsResult = await attempt(url);
+  if (httpsResult !== null) return httpsResult;
+  // Some targets only answer over plain HTTP; retry once before giving up.
+  if (url.startsWith('https://')) return attempt(url.replace('https://', 'http://'));
+  return null;
+}
+
 // Generate backup/config file variants
 function generateBackupVariants(foundPaths: string[]): string[] {
   const variants: string[] = [];
@@ -316,32 +420,112 @@ export const handler = async (req: Request): Promise<Response> => {
       internalLinks: [],
       backupVariants: [],
       configVariants: [],
+      discoveredPaths: [],
+      adminCandidates: [],
+      fileCandidates: [],
+      robotsPaths: [],
+      sitemapPaths: [],
+      securityTxt: null,
       stats: {
         jsFilesParsed: 0,
         endpointsExtracted: 0,
         backupVariantsGenerated: 0,
         apiRoutesFound: 0,
+        pagesCrawled: 0,
+        discoveredPaths: 0,
       },
     };
 
-    // LAYER 1: Entry surface enumeration from HTML
-    if (html) {
-      // Extract JS files
-      result.jsFiles = extractJsFiles(html, domain);
+    const base = `https://${domain}`;
+    // Hard budget: the Vercel wrapper allows 60s. Crawling, sitemaps and JS
+    // parsing must finish well before that or the function is killed mid-flight.
+    const intelDeadline = Date.now() + 30000;
 
-      // Extract hidden paths from comments
-      result.hiddenPaths = extractHtmlComments(html);
+    // LAYER 0: Machine-readable entry points. robots.txt and sitemap.xml are
+    // published by the site owner and routinely reveal real directories that no
+    // wordlist would guess. security.txt is recorded as recon context.
+    const [robotsTxt, sitemapXml, securityTxt] = await Promise.all([
+      fetchText(`${base}/robots.txt`),
+      fetchText(`${base}/sitemap.xml`),
+      fetchText(`${base}/.well-known/security.txt`).then(t => t || fetchText(`${base}/security.txt`)),
+    ]);
 
-      // Extract internal links
-      result.internalLinks = extractInternalLinks(html, domain);
+    if (robotsTxt) result.robotsPaths = parseRobots(robotsTxt, domain);
+    if (securityTxt) result.securityTxt = securityTxt.slice(0, 4000);
 
-      console.log(`[AuthHunt-DeepIntel] Found ${result.jsFiles.length} JS files, ${result.hiddenPaths.length} hidden paths`);
+    const sitemapPaths = new Set<string>();
+    if (sitemapXml) {
+      const parsed = parseSitemap(sitemapXml, domain);
+      parsed.paths.forEach(p => sitemapPaths.add(p));
+      // Follow up to five child sitemaps (sitemap index files).
+      for (const child of parsed.sitemaps.slice(0, 5)) {
+        const childXml = await fetchText(child);
+        if (!childXml) continue;
+        parseSitemap(childXml, domain).paths.forEach(p => sitemapPaths.add(p));
+      }
     }
+    // Alternate sitemap locations used by WordPress, Ghost, Docusaurus, etc.
+    if (sitemapPaths.size === 0) {
+      for (const alt of ['/sitemap_index.xml', '/sitemap-index.xml', '/wp-sitemap.xml']) {
+        const xml = await fetchText(`${base}${alt}`);
+        if (!xml) continue;
+        const parsed = parseSitemap(xml, domain);
+        parsed.paths.forEach(p => sitemapPaths.add(p));
+        for (const child of parsed.sitemaps.slice(0, 3)) {
+          const childXml = await fetchText(child);
+          if (childXml) parseSitemap(childXml, domain).paths.forEach(p => sitemapPaths.add(p));
+        }
+        if (sitemapPaths.size > 0) break;
+      }
+    }
+    result.sitemapPaths = [...sitemapPaths];
+
+    // LAYER 1: Entry surface enumeration from HTML
+    const htmlByPage: string[] = [];
+    if (html) {
+      result.jsFiles = extractJsFiles(html, domain);
+      result.hiddenPaths = extractHtmlComments(html);
+      result.internalLinks = extractInternalLinks(html, domain);
+      htmlByPage.push(html);
+    }
+
+    // LAYER 1b: Shallow same-origin crawl (homepage links → up to 8 pages).
+    // A single homepage only exposes the marketing shell; following a handful
+    // of real links surfaces documentation, language variants, portals and the
+    // actual login routes.
+    const crawlQueue = result.internalLinks
+      .filter(p => isUsefulPath(p) && !ASSET_EXT.test(p))
+      .slice(0, 8);
+    const extraLinks: string[] = [];
+    const extraJs: string[] = [];
+
+    for (const pagePath of crawlQueue) {
+      if (Date.now() > intelDeadline) break;
+      const pageHtml = await fetchText(`${base}${pagePath}`, 8000);
+      if (!pageHtml) continue;
+      htmlByPage.push(pageHtml);
+      result.stats.pagesCrawled++;
+      for (const link of extractInternalLinks(pageHtml, domain)) {
+        if (isUsefulPath(link) && extraLinks.length < 150) extraLinks.push(link);
+      }
+      extraLinks.push(...extractHtmlComments(pageHtml));
+      extraJs.push(...extractJsFiles(pageHtml, domain));
+    }
+
+    result.internalLinks = [...new Set([...result.internalLinks, ...extraLinks])];
+    result.jsFiles = [...new Set([...result.jsFiles, ...extraJs])];
+    result.hiddenPaths = [...new Set([
+      ...result.hiddenPaths,
+      ...(htmlByPage.length > 1 ? extractHtmlComments(htmlByPage.join('\n')) : []),
+    ])];
+
+    console.log(`[AuthHunt-DeepIntel] robots=${result.robotsPaths.length} sitemap=${result.sitemapPaths.length} pages=${result.stats.pagesCrawled} js=${result.jsFiles.length}`);
 
     // LAYER 2: JavaScript intelligence mining
     const jsEndpoints: string[] = [];
 
-    for (const jsUrl of result.jsFiles.slice(0, 10)) { // Limit to first 10 JS files
+    for (const jsUrl of result.jsFiles.slice(0, 20)) { // Up to 20 bundles
+      if (Date.now() > intelDeadline) break;
       try {
         let currentUrl = jsUrl;
         let controller = new AbortController();
@@ -393,6 +577,35 @@ export const handler = async (req: Request): Promise<Response> => {
     );
     result.stats.apiRoutesFound = result.apiRoutes.length;
 
+    // ── Consolidate everything into concrete, deduplicated site paths ──
+    // This is the payload the admin scanner and file scanner consume: real
+    // paths that came from the site itself (links, sitemap, robots, comments,
+    // JS), never invented ones.
+    const discovered = new Set<string>();
+    const discoverySources: string[][] = [
+      result.internalLinks,
+      result.robotsPaths,
+      result.sitemapPaths,
+      result.hiddenPaths,
+      result.extractedEndpoints,
+      result.apiRoutes,
+    ];
+    for (const source of discoverySources) {
+      for (const raw of source) {
+        if (typeof raw !== 'string' || !raw.startsWith('/')) continue;
+        const clean = raw.split('#')[0].split('?')[0].trim();
+        if (!isUsefulPath(clean)) continue;
+        discovered.add(clean);
+      }
+    }
+    result.discoveredPaths = [...discovered].slice(0, 400);
+
+    const adminRe = /(?:^|[\/._-])(admin|administrator|dashboard|manage|manager|panel|console|controlpanel|backend|cms|login|signin|sign-in|auth|sso|account|staff|portal|webadmin|siteadmin|moderator|cp)(?:[\/._-]|$)/i;
+    const fileRe = /\.(?:env|sql|db|sqlite3?|bak|old|orig|save|swp|swo|tmp|log|zip|tar|tgz|rar|7z|gz|bz2|pem|key|p12|pfx|kdbx|ovpn|mobileconfig|ini|cfg|conf|yml|yaml|xml|json|lock|tfstate|tfvars|dist|sample|example|backup|copy)$/i;
+    result.adminCandidates = result.discoveredPaths.filter(p => adminRe.test(p)).slice(0, 200);
+    result.fileCandidates = result.discoveredPaths.filter(p => fileRe.test(p)).slice(0, 200);
+    result.stats.discoveredPaths = result.discoveredPaths.length;
+
     // LAYER 3: Generate backup variants for validated paths
     if (validatedPaths && validatedPaths.length > 0) {
       result.backupVariants = generateBackupVariants(validatedPaths);
@@ -417,6 +630,7 @@ export const handler = async (req: Request): Promise<Response> => {
           result.internalLinks.length +
           result.backupVariants.length +
           result.configVariants.length +
+          result.discoveredPaths.length +
           recursiveExpansions.length,
       }),
       { headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
