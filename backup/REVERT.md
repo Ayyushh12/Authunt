@@ -11,6 +11,7 @@ imported by the app at runtime.
 | 403 bypasser + login intruder | `a6d7539` | `3dcd0ac` |
 | Scan accuracy (admin/files/AI) | `85d4cca` | `4610eb1` |
 | Recon accuracy (tech/wordlist/files) | `e9642ef` | `066c522` |
+| 403 accuracy (control probes) | `f1f69a3` | `09226a7` |
 
 ## Baseline (403 bypasser & login intruder)
 
@@ -46,6 +47,20 @@ To revert **only** the recon-accuracy change after it has been committed:
 git revert --no-edit 066c522
 ```
 
+## Baseline (403 accuracy)
+
+| Item | Value |
+| --- | --- |
+| Baseline commit | `f1f69a3` — *docs(backup): record recon-accuracy change set and revert path* |
+| Improvement commit | `09226a7` — *fix(bypass): control-probe calibration, real-world 403 techniques, adversarial harness* |
+| Verification harness | `scripts/e2e-403-bypass.ts` (22 checks, 4 mock origins) |
+
+To revert **only** the 403-accuracy change after it has been committed:
+
+```powershell
+git revert --no-edit 09226a7
+```
+
 To revert everything to the original v4.1 baseline (destructive):
 
 ```powershell
@@ -59,6 +74,9 @@ history and leaves the 403 bypasser / login intruder (`3dcd0ac`) and scan
 accuracy (`4610eb1`) improvements in place.
 
 `git revert 4610eb1` reverts only the earlier scan-accuracy change.
+
+`git revert 09226a7` reverts only the 403-accuracy change (control probes,
+extra techniques, harness) and keeps the earlier 403 engine rebuild.
 
 The snapshot files are byte-for-byte copies of the baseline versions. They were
 verified with SHA-256 before any edits.
@@ -128,6 +146,24 @@ powershell -ExecutionPolicy Bypass -File backup/revert.ps1 -Mode files
 # Hard reset the whole repository to the baseline (destructive)
 powershell -ExecutionPolicy Bypass -File backup/revert.ps1 -Mode all -Force
 ```
+
+## Verification harnesses
+
+Both harnesses run fully offline against ephemeral `127.0.0.1` mock servers, so
+they need no network access and no API keys:
+
+```powershell
+# 403 accuracy: secure origin, catch-all, login wall, soft-404 (22 checks)
+$env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-403-bypass.ts
+
+# Scan accuracy: admin finder, sensitive files, tech fingerprint, wordlists (30 checks)
+$env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-scan-accuracy.ts
+```
+
+A 403-accuracy run must show `A found real bypasses`, all technique checks
+passing, and **zero** successes for the catch-all, login-wall and soft-404
+origins. Any success on those origins means the control-probe calibration
+regressed and the scanner is producing false positives.
 
 ## Notes
 
