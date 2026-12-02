@@ -13,6 +13,7 @@ imported by the app at runtime.
 | Recon accuracy (tech/wordlist/files) | `e9642ef` | `066c522` |
 | 403 accuracy (control probes) | `f1f69a3` | `09226a7` |
 | Whole-site recon (crawl/tech/paths) | `2572b67` | `3b4620e` |
+| Advanced security engine (12 modules) | `1a52cfe` | `33e999e` |
 
 ## Baseline (403 bypasser & login intruder)
 
@@ -97,6 +98,54 @@ To revert **only** the whole-site recon change after it has been committed:
 git revert --no-edit 3b4620e
 ```
 
+## Advanced security engine (12 modules)
+
+| Item | Value |
+| --- | --- |
+| Baseline commit | `1a52cfe` — *docs(backup): record whole-site recon change set and revert path* |
+| Improvement commit | `33e999e` — *feat(advanced): rebuild all 12 advanced modules on a calibrated evidence engine* |
+| Git tag | `pre-advanced-engine` |
+| Verification harness | `scripts/e2e-advanced-engine.ts` (34 checks, offline mock origin) |
+| New shared layer | `server/src/lib/http-calibration.ts` |
+| New modules | `server/src/advanced/shared.ts` + 12 module files |
+
+What this change set adds:
+
+- **Calibrated evidence layer** in `server/src/lib/http-calibration.ts`: raw
+  `http`/`https` requests (payload characters preserved), gzip/brotli/deflate,
+  byte bodies, `set-cookie` arrays, normalised body hashing, token similarity,
+  auth/generic-error/soft-404/catch-all detection, and `calibrate()` baselines.
+- **Thin dispatcher** in `server/src/functions/advanced-engine.ts`: all 12
+  feature IDs map to `server/src/advanced/*.ts`, with path override for the 403
+  engine and streamed plain-text output.
+- **403 engine** delegates to the canonical `bypass-403` SSE core, so the
+  advanced panel and the standalone panel share the same control-probe
+  calibration.
+- **Sensitive loader** reuses `validateSensitivePayload` from
+  `scan-sensitive-files.ts`; a 200 response is never a finding without content
+  proof.
+- **CMS scanner** reuses `detectTechnologies` from `fingerprint-tech.ts` and
+  validates CMS-specific evidence (WordPress users/XML-RPC/backups, Drupal
+  CHANGELOG, Joomla README, actuator/phpinfo/server-status, GraphQL schema).
+- **Cache engine** only confirms poisoning after the canary persists on a
+  same-key replay **and** the replay shows a cache hit/`Age`; reflection alone
+  is a warning.
+- **JWT engine** only runs active forgery tests after proving an authorization
+  boundary, signs a real HS256 confusion token with the server's public key,
+  and treats tokens discovered in the response as structural-only.
+- **UI** (`AdvancedScan.tsx`, `AdvancedPanel.tsx`): adds medium/low severities,
+  parses the highest severity token first, removes `dangerouslySetInnerHTML`,
+  fixes stale finding counts, and corrects misleading option labels.
+
+To revert **only** the advanced-engine change after it has been committed:
+
+```powershell
+git revert --no-edit 33e999e
+```
+
+The baseline tag `pre-advanced-engine` points at `1a52cfe`, the previous HEAD
+before this change set.
+
 To revert everything to the original v4.1 baseline (destructive):
 
 ```powershell
@@ -117,6 +166,10 @@ extra techniques, harness) and keeps the earlier 403 engine rebuild.
 `git revert 3b4620e` reverts only the whole-site recon change (crawl, signature
 layer, curated data, files-mode wiring, recon harness) and keeps all earlier
 accuracy work.
+
+`git revert 33e999e` reverts only the advanced-engine rebuild (calibration layer,
+12 modules, dispatcher, advanced UI changes, advanced harness) and keeps all
+earlier scan/recon/403 work.
 
 The snapshot files are byte-for-byte copies of the baseline versions. They were
 verified with SHA-256 before any edits.
@@ -189,7 +242,7 @@ powershell -ExecutionPolicy Bypass -File backup/revert.ps1 -Mode all -Force
 
 ## Verification harnesses
 
-Both harnesses run fully offline against ephemeral `127.0.0.1` mock servers, so
+All harnesses run fully offline against ephemeral `127.0.0.1` mock servers, so
 they need no network access and no API keys:
 
 ```powershell
@@ -201,7 +254,17 @@ $env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-scan-accuracy.t
 
 # Recon accuracy: crawl, Wappalyzer signatures, wordlist data, dir listing (21 checks)
 $env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-recon-accuracy.ts
+
+# Advanced engine: 12 modules, false-positive traps + planted true positives (34 checks)
+$env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-advanced-engine.ts
 ```
+
+An advanced-engine run must find the planted `.env`, `.git/HEAD`, cache poison,
+`alg:none`/empty-signature bypass, evaluated SSTI, unsigned CSRF form, empty
+CAPTCHA token, `X-Forwarded-For` rate-limit bypass and WordPress user API, while
+**not** reporting the soft-404 shell, static assets, marketing "49", reflected
+SSTI, token-enforced forms, enforced CAPTCHA, strict rate limiter, strict WAF,
+wildcard CORS, or public JWT endpoints.
 
 A recon-accuracy run must detect WordPress/Next.js/ASP.NET from real structural
 signals, must **not** detect a CMS from marketing copy, must find the robots,
