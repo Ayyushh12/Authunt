@@ -1,0 +1,457 @@
+/**
+ * End-to-end accuracy harness for the advanced security modules.
+ *
+ * Every mock origin is deliberately hostile to naive scanners:
+ *  - unknown paths return a friendly 200 shell (soft-404 / SPA catch-all),
+ *  - marketing pages contain the literal string "49" and reflected payloads,
+ *  - a strict WAF blocks every evasion variant,
+ *  - a strict rate limiter ignores forwarding headers,
+ *  - a CSRF/CAPTCHA endpoint really validates its token,
+ *  - /api/me rejects anonymous requests but accepts a valid JWT.
+ *
+ * True positives are planted next to the false-positive traps:
+ *  - a real .env and .git/HEAD,
+ *  - a cache poison that is replayed on a second request,
+ *  - an alg:none JWT bypass on /api/me,
+ *  - a template expression that is actually evaluated,
+ *  - an unsigned form that returns a success state,
+ *  - a CAPTCHA form that accepts an empty token,
+ *  - a rate limiter that trusts X-Forwarded-For,
+ *  - a WordPress user API.
+ *
+ * Run: npx tsx scripts/e2e-advanced-engine.ts
+ */
+import * as http from 'http';
+import { AddressInfo } from 'net';
+import { createHmac } from 'crypto';
+
+process.env.GEMINI_API_KEY = '';
+process.env.GROQ_API_KEY = '';
+process.env.NVIDIA_API_KEY = '';
+process.env.OPENAI_API_KEY = '';
+
+const HOMEPAGE = `<!doctype html><html><head><title>Authunt Mock Store</title></head><body>
+<h1>Welcome to the mock store</h1>
+<p>We ship worldwide and support 49 integrations.</p>
+<a href="/products">Products</a> <a href="/about">About</a>
+<script src="/assets/app.js"></script>
+</body></html>`;
+
+const WAF_APP_PAGE = `<!doctype html><html><head><title>WAF Protected App</title></head><body>
+<h1>Operations Dashboard</h1>
+<p>Authenticated application area with order management.</p>
+</body></html>`;
+
+const ADMIN_HTML = `<!doctype html><html><head><title>Admin Console</title></head><body>
+<h1>Administration</h1><p>User management, billing and audit logs.</p>
+<table><tr><th>User</th><th>Role</th></tr><tr><td>alice</td><td>admin</td></tr></table>
+</body></html>`;
+
+const ENV_FILE = `# production secrets
+DB_HOST=db.internal.example
+DB_USER=app
+DB_PASSWORD=sup3r-s3cret-value
+API_KEY=ak_live_9f8e7d6c5b4a3210
+JWT_SECRET=another-long-secret-value
+`;
+
+function b64(input: string): string {
+  return Buffer.from(input).toString('base64url');
+}
+
+const JWT_SECRET = 'harness-secret';
+const JWT_HEADER = b64(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+const JWT_PAYLOAD = b64(JSON.stringify({ sub: 'admin', role: 'admin', exp: Math.floor(Date.now() / 1000) + 3600 }));
+const VALID_JWT = `${JWT_HEADER}.${JWT_PAYLOAD}.${createHmac('sha256', JWT_SECRET).update(`${JWT_HEADER}.${JWT_PAYLOAD}`).digest('base64url')}`;
+
+interface MockState {
+  poisonedHost: string;
+  counts: Map<string, number>;
+}
+
+function send(res: http.ServerResponse, status: number, body: string, headers: Record<string, string> = {}) {
+  res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', ...headers });
+  res.end(body);
+}
+
+function readBody(req: http.IncomingMessage): Promise<string> {
+  return new Promise(resolve => {
+    const chunks: Buffer[] = [];
+    req.on('data', chunk => chunks.push(Buffer.from(chunk)));
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', () => resolve(''));
+  });
+}
+
+function makeServer(state: MockState): http.Server {
+  return http.createServer(async (req, res) => {
+    const rawUrl = req.url || '/';
+    const url = new URL(rawUrl, 'http://mock.local');
+    const path = url.pathname;
+    const method = (req.method || 'GET').toUpperCase();
+    const body = method === 'GET' || method === 'HEAD' ? '' : await readBody(req);
+    const decodedQuery = decodeURIComponent(rawUrl);
+    const lower = `${rawUrl} ${body}`.toLowerCase();
+
+    if (path === '/robots.txt') {
+      return send(res, 200, 'User-agent: *\nDisallow: /secret-admin\nDisallow: /backup\n', { 'Content-Type': 'text/plain' });
+    }
+
+    if (path === '/.env') {
+      return send(res, 200, ENV_FILE, { 'Content-Type': 'text/plain' });
+    }
+
+    if (path === '/assets/app.js') {
+      return send(res, 200, 'function init(){return 1}\nconst boot=()=>init();\nrequire("./boot");\n', { 'Content-Type': 'application/javascript' });
+    }
+
+    if (path === '/.git/HEAD') {
+      return send(res, 200, 'ref: refs/heads/main\n', { 'Content-Type': 'text/plain' });
+    }
+
+    if (path === '/wp-json/wp/v2/users') {
+      return send(res, 200, JSON.stringify([{ id: 1, name: 'admin', slug: 'admin' }]), { 'Content-Type': 'application/json' });
+    }
+
+    if (path === '/api/me') {
+      const auth = String(req.headers.authorization || '');
+      if (!auth.startsWith('Bearer ')) {
+        return send(res, 401, JSON.stringify({ error: 'unauthorized' }), { 'Content-Type': 'application/json' });
+      }
+      const token = auth.slice(7);
+      const parts = token.split('.');
+      let alg = '';
+      try {
+        alg = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8')).alg || '';
+      } catch { /* malformed */ }
+      if (token === VALID_JWT || (parts[2] === '' && (alg === 'none' || alg === 'HS256'))) {
+        return send(res, 200, JSON.stringify({ user: 'admin', role: 'admin' }), { 'Content-Type': 'application/json' });
+      }
+      return send(res, 401, JSON.stringify({ error: 'invalid token' }), { 'Content-Type': 'application/json' });
+    }
+
+    if (path === '/cache-reflect') {
+      const forwarded = String(req.headers['x-forwarded-host'] || '');
+      const html = `<!doctype html><html><head><title>Reflect only</title></head><body>${forwarded ? `<a href="http://${forwarded}/">home</a>` : '<p>No forwarded host.</p>'}</body></html>`;
+      return send(res, 200, html, { 'Cache-Control': 'no-store', 'X-Cache': 'MISS' });
+    }
+
+    if (path === '/cache-poison') {
+      const forwarded = String(req.headers['x-forwarded-host'] || '');
+      if (forwarded) state.poisonedHost = forwarded;
+      const host = state.poisonedHost;
+      const html = `<!doctype html><html><head><title>Poison target</title></head><body><h1>Content</h1>${host ? `<a href="http://${host}/">home</a>` : ''}</body></html>`;
+      return send(res, 200, html, {
+        'Cache-Control': 'public, max-age=60',
+        'X-Cache': host ? 'HIT' : 'MISS',
+      });
+    }
+    if (path.startsWith('/cache-poison/') || path.startsWith('/cache-poison;')) {
+      return send(res, 404, 'Not found', { 'Cache-Control': 'no-store' });
+    }
+
+    if (path === '/csrf-ok') {
+      if (method === 'GET') {
+        return send(res, 200, `<html><body><form method="POST" action="/csrf-ok">
+<input type="hidden" name="csrf_token" value="good-token">
+<input type="email" name="email" value="user@example.com">
+<button type="submit">Save</button></form></body></html>`);
+      }
+      const params = new URLSearchParams(body);
+      if (params.get('csrf_token') === 'good-token') {
+        return send(res, 200, '<html><body><h1>Profile saved successfully</h1></body></html>');
+      }
+      return send(res, 403, '<html><body>Invalid CSRF token</body></html>');
+    }
+
+    if (path === '/csrf-bad') {
+      if (method === 'GET') {
+        return send(res, 200, `<html><body><form method="POST" action="/csrf-bad">
+<input type="email" name="email" value="user@example.com">
+<button type="submit">Subscribe</button></form></body></html>`);
+      }
+      return send(res, 200, '<html><body><h1>Thank you, your request was submitted.</h1></body></html>');
+    }
+
+    if (path === '/captcha-ok' || path === '/captcha-bad') {
+      if (method === 'GET') {
+        return send(res, 200, `<html><body><form method="POST" action="${path}">
+<input type="email" name="email" value="user@example.com">
+<div class="g-recaptcha" data-sitekey="test-site-key"></div>
+<input type="hidden" name="g-recaptcha-response" value="">
+<button type="submit">Send</button></form></body></html>`);
+      }
+      if (path === '/captcha-ok') {
+        const params = new URLSearchParams(body);
+        if (!params.get('g-recaptcha-response')) {
+          return send(res, 403, '<html><body>captcha required</body></html>');
+        }
+        return send(res, 200, '<html><body>Thank you, submitted.</body></html>');
+      }
+      return send(res, 200, '<html><body><h1>Thank you, submitted.</h1></body></html>');
+    }
+
+    if (path === '/ssti' || path === '/safe-ssti') {
+      const value = url.searchParams.get('authunt_ssti') || '';
+      if (path === '/ssti') {
+        const evaluated = value.includes('${31337*3}') ? '94011' : '';
+        return send(res, 200, `<!doctype html><html><head><title>SSTI target</title></head><body><p>Result: ${evaluated}</p></body></html>`);
+      }
+      // Reflect the payload literally and keep an unrelated "49" on the page.
+      return send(res, 200, `<!doctype html><html><head><title>Safe page</title></head><body><p>49 integrations. Echo: ${value.replace(/[<>]/g, '')}</p></body></html>`);
+    }
+
+    if (path === '/cookies') {
+      return send(res, 200, HOMEPAGE, {
+        'Set-Cookie': 'sessionid=aaaaaaaa; Path=/, _ga=GA1.2.123456789.123456789; Path=/, theme=dark; Path=/',
+      });
+    }
+
+    if (path === '/rl-strict' || path === '/rl-bypass') {
+      const forwarded = String(req.headers['x-forwarded-for'] || '');
+      if (path === '/rl-bypass' && forwarded) {
+        return send(res, 200, HOMEPAGE);
+      }
+      const count = (state.counts.get(path) || 0) + 1;
+      state.counts.set(path, count);
+      if (count > 5) {
+        return send(res, 429, '<html><body>Too many requests. Slow down.</body></html>');
+      }
+      return send(res, 200, HOMEPAGE);
+    }
+
+    if (path === '/waf-bypass') {
+      // Double-encoded input is decoded by the application but missed by this
+      // mock WAF, which only looks at the raw query string once.
+      const lowerRaw = rawUrl.toLowerCase();
+      if (lowerRaw.includes('%2527') || lowerRaw.includes('%253c')) {
+        return send(res, 200, WAF_APP_PAGE);
+      }
+      const blockedMarkers = ["'", '%27', '%3c', '<svg', 'jndi', '../', '..%2f', '/**/', ' or '];
+      if (blockedMarkers.some(marker => `${lowerRaw} ${body}`.toLowerCase().includes(marker))) {
+        return send(res, 403, '<html><head><title>Not Acceptable</title></head><body>Request blocked by ModSecurity.</body></html>');
+      }
+      return send(res, 200, WAF_APP_PAGE);
+    }
+
+    if (path === '/waf-strict') {
+      const blockedMarkers = [
+        "'", ' or ', '%27', '%3c', '<svg', 'jndi', '../', '%2e%2e', 'script', 'scrip', '/**/', "%'='", '%u003c', '%00',
+      ];
+      if (blockedMarkers.some(marker => lower.includes(marker))) {
+        return send(res, 403, '<html><head><title>Not Acceptable</title></head><body>Request blocked by ModSecurity. Not Acceptable.</body></html>');
+      }
+      return send(res, 200, HOMEPAGE);
+    }
+
+    if (path === '/cms') {
+      return send(res, 200, `<!doctype html><html><head><title>Mock CMS</title>
+<meta name="generator" content="WordPress 6.4"><link rel="stylesheet" href="/wp-content/themes/mock/style.css"></head>
+<body><h1>Mock CMS</h1></body></html>`);
+    }
+
+    if (path === '/admin') {
+      const spoofed = ['x-forwarded-for', 'x-real-ip', 'x-client-ip', 'x-originating-ip', 'true-client-ip']
+        .some(name => !!req.headers[name]);
+      return send(res, spoofed ? 200 : 403, spoofed ? ADMIN_HTML : '<html><head><title>Access Denied</title></head><body>Access denied</body></html>');
+    }
+
+    // Soft-404 / SPA shell: every unknown path returns the same 200 page.
+    return send(res, 200, HOMEPAGE);
+  });
+}
+
+function listen(server: http.Server): Promise<string> {
+  return new Promise(resolve => {
+    server.listen(0, '127.0.0.1', () => {
+      const port = (server.address() as AddressInfo).port;
+      resolve(`http://127.0.0.1:${port}`);
+    });
+  });
+}
+
+async function runModule(handler: any, featureId: string, targetUrl: string, options: Record<string, any> = {}): Promise<string[]> {
+  const response = await handler(new Request('http://localhost/api/advanced-engine', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ featureId, targetUrl, options }),
+  }));
+  if (!response.ok) throw new Error(`module ${featureId} returned HTTP ${response.status}`);
+  const contentType = response.headers.get('content-type') || '';
+  if (!contentType.startsWith('text/plain')) throw new Error(`module ${featureId} returned ${contentType}`);
+  const text = await response.text();
+  return text.split(/\r?\n/).filter(line => line.trim().length > 0);
+}
+
+function has(lines: string[], pattern: RegExp): boolean {
+  return lines.some(line => pattern.test(line));
+}
+
+function count(lines: string[], pattern: RegExp): number {
+  return lines.filter(line => pattern.test(line)).length;
+}
+
+async function main() {
+  const state: MockState = { poisonedHost: '', counts: new Map() };
+  const server = makeServer(state);
+  const origin = await listen(server);
+
+  const mod: any = await import('../server/src/functions/advanced-engine');
+  const handler = mod.handler ?? mod.default?.handler;
+  if (!handler) throw new Error('advanced-engine did not export a handler');
+
+  let passed = 0;
+  let failed = 0;
+  const failures: string[] = [];
+
+  function check(name: string, ok: boolean, detail: string) {
+    if (ok) {
+      passed++;
+      console.log(`  PASS  ${name}`);
+    } else {
+      failed++;
+      failures.push(`${name} :: ${detail}`);
+      console.log(`  FAIL  ${name}\n        ${detail}`);
+    }
+  }
+
+  try {
+    // ── Fuzzer ─────────────────────────────────────────────────────────────
+    console.log('\n[fuzzer] soft-404 shell must not hide a real .env and .git/HEAD');
+    {
+      const lines = await runModule(handler, 'fuzzer', `${origin}/`, { depth: '1', ext: 'common', threads: '10' });
+      check('fuzzer finds /.env with content proof', has(lines, /FILE → \/\.env\b/), lines.filter(l => l.includes('/.env')).join(' | '));
+      check('fuzzer finds /.git/HEAD with content proof', has(lines, /FILE → \/\.git\/HEAD\b/), lines.filter(l => l.includes('.git/HEAD')).join(' | '));
+      check('fuzzer reports the catch-all shell', has(lines, /catch-all 200 shell detected|soft-404/), lines.filter(l => /catch-all|soft-404/.test(l)).join(' | '));
+      const randomNoise = lines.filter(line => /\[SUCCESS\].*(LIVE|FILE).*authunt-missing/i.test(line));
+      check('fuzzer does not report the soft-404 shell as live', randomNoise.length === 0, randomNoise.join(' | '));
+      check('fuzzer does not report standard metadata files', !has(lines, /\[SUCCESS\].*(robots\.txt|sitemap\.xml)/), lines.filter(l => /\[SUCCESS\].*(robots|sitemap)/.test(l)).join(' | '));
+      check('fuzzer does not report a static JavaScript asset as a finding', !has(lines, /\[SUCCESS\].*\/assets\/app\.js/), lines.filter(l => /app\.js/.test(l)).join(' | '));
+    }
+
+    // ── Sensitive files ────────────────────────────────────────────────────
+    console.log('\n[nessus] only content-validated files count');
+    {
+      const lines = await runModule(handler, 'nessus', `${origin}/`, { scope: 'all' });
+      check('sensitive scan finds /.env', has(lines, /\[SUCCESS\] \[CRITICAL\] \/\.env exposed/), lines.filter(l => l.includes('/.env')).join(' | '));
+      check('sensitive scan finds /.git/HEAD', has(lines, /\[SUCCESS\] \[CRITICAL\] \/\.git\/HEAD exposed/), lines.filter(l => l.includes('.git/HEAD')).join(' | '));
+      const falsePositives = lines.filter(line => /\[SUCCESS\] \[[A-Z]+\] \/(config|backup|debug|admin)\.(php|bak|old) exposed/.test(line));
+      check('sensitive scan does not flag the soft-404 shell', falsePositives.length === 0, falsePositives.join(' | '));
+    }
+
+    // ── Cache poisoning ────────────────────────────────────────────────────
+    console.log('\n[timestamp] cache poisoning needs a replay, not just reflection');
+    {
+      const lines = await runModule(handler, 'timestamp', `${origin}/cache-poison`, { tactic: 'unkeyed' });
+      check('cache poisoning confirmed on same-key replay', has(lines, /\[CRITICAL\] Web cache poisoning confirmed/), lines.filter(l => /cache poisoning/i.test(l)).join(' | '));
+
+      const reflected = await runModule(handler, 'timestamp', `${origin}/cache-reflect`, { tactic: 'unkeyed' });
+      check('reflection without a replay is not cache poisoning', !has(reflected, /\[CRITICAL\] Web cache poisoning confirmed/), reflected.filter(l => /cache poisoning|not stored/.test(l)).join(' | '));
+    }
+
+    // ── JWT ────────────────────────────────────────────────────────────────
+    console.log('\n[jwt] alg:none is only reported after an authorization boundary is proven');
+    {
+      const lines = await runModule(handler, 'jwt', `${origin}/api/me`, { token: VALID_JWT, attack: 'none' });
+      check('valid token reaches protected content', has(lines, /Authorization boundary confirmed/), lines.filter(l => /Authorization boundary/.test(l)).join(' | '));
+      check('alg:none bypass confirmed', has(lines, /\[CRITICAL\] The server accepted an unsigned alg:none token/), lines.filter(l => /alg:none/.test(l)).join(' | '));
+      check('empty signature bypass confirmed', has(lines, /\[CRITICAL\] The server accepted a token with an empty signature/), lines.filter(l => /empty signature/.test(l)).join(' | '));
+
+      const publicPage = await runModule(handler, 'jwt', `${origin}/`, { token: VALID_JWT, attack: 'none' });
+      check('public page is not called an auth bypass', !has(publicPage, /\[CRITICAL\]/), publicPage.filter(l => /CRITICAL|protected content/.test(l)).join(' | '));
+    }
+
+    // ── Logger / SSTI ──────────────────────────────────────────────────────
+    console.log('\n[logger] evaluated arithmetic counts; reflected payloads and "49" do not');
+    {
+      const vulnerable = await runModule(handler, 'logger', `${origin}/ssti`, { intensity: 'deep', cors: 'disabled' });
+      check('SSTI confirmed when the expression is evaluated', has(vulnerable, /\[CRITICAL\] Server-Side Template Injection confirmed/), vulnerable.filter(l => /Template Injection/.test(l)).join(' | '));
+
+      const safe = await runModule(handler, 'logger', `${origin}/safe-ssti`, { intensity: 'deep', cors: 'disabled' });
+      check('literal reflection + marketing "49" is not SSTI', !has(safe, /\[CRITICAL\] Server-Side Template Injection/), safe.filter(l => /Template Injection|94011/.test(l)).join(' | '));
+    }
+
+    // ── CSRF ───────────────────────────────────────────────────────────────
+    console.log('\n[csrf] a real token check is not a finding; an unsigned success state is');
+    {
+      const enforced = await runModule(handler, 'csrf', `${origin}/csrf-ok`);
+      check('token-enforced form is not reported', !has(enforced, /\[HIGH\] CSRF token is not enforced/), enforced.filter(l => /CSRF token/.test(l)).join(' | '));
+
+      const vulnerable = await runModule(handler, 'csrf', `${origin}/csrf-bad`);
+      check('unsigned form returning success is reported', has(vulnerable, /\[HIGH\] Form .* accepted an unsigned POST/), vulnerable.filter(l => /unsigned POST/.test(l)).join(' | '));
+    }
+
+    // ── CAPTCHA ────────────────────────────────────────────────────────────
+    console.log('\n[captcha] empty-token acceptance is reported only on a success state');
+    {
+      const enforced = await runModule(handler, 'captcha', `${origin}/captcha-ok`);
+      check('enforced CAPTCHA is not reported as bypassed', !has(enforced, /\[HIGH\] CAPTCHA form .* accepted/), enforced.filter(l => /CAPTCHA form/.test(l)).join(' | '));
+
+      const vulnerable = await runModule(handler, 'captcha', `${origin}/captcha-bad`);
+      check('CAPTCHA accepting an empty token is reported', has(vulnerable, /\[HIGH\] CAPTCHA form .* accepted/), vulnerable.filter(l => /CAPTCHA form/.test(l)).join(' | '));
+    }
+
+    // ── Rate limit ─────────────────────────────────────────────────────────
+    console.log('\n[rate-limit] bypass requires a control request to still be limited');
+    {
+      const strict = await runModule(handler, 'rate-limit', `${origin}/rl-strict`, { burst: 12 });
+      check('strict limiter is not reported as bypassed', !has(strict, /\[HIGH\] Rate-limit bypass confirmed/), strict.filter(l => /bypass confirmed/.test(l)).join(' | '));
+
+      const weak = await runModule(handler, 'rate-limit', `${origin}/rl-bypass`, { burst: 12 });
+      check('forwarding-header bypass is reported', has(weak, /\[HIGH\] Rate-limit bypass confirmed via X-Forwarded-For/), weak.filter(l => /bypass confirmed/.test(l)).join(' | '));
+    }
+
+    // ── WAF ────────────────────────────────────────────────────────────────
+    console.log('\n[waf] a block page for every variant is not a bypass');
+    {
+      const lines = await runModule(handler, 'waf', `${origin}/waf-strict`, { level: 'active', encoding: 'double' });
+      check('WAF blocks are observed', has(lines, /\[WARN\].*blocked/), lines.filter(l => /blocked/.test(l)).join(' | '));
+      check('no bypass is invented when every variant stays blocked', !has(lines, /\[(?:HIGH|MEDIUM)\] WAF rule bypass/), lines.filter(l => /WAF rule bypass/.test(l)).join(' | '));
+
+      const bypass = await runModule(handler, 'waf', `${origin}/waf-bypass`, { level: 'active', encoding: 'double' });
+      check('a variant that reaches the app is reported', has(bypass, /\[(?:HIGH|MEDIUM)\] WAF rule bypass/), bypass.join(' | '));
+    }
+
+    // ── Cookies ────────────────────────────────────────────────────────────
+    console.log('\n[cookie] weak session cookie is flagged; analytics cookie is not');
+    {
+      const lines = await runModule(handler, 'cookie', `${origin}/cookies`);
+      check('session cookie without HttpOnly is flagged', has(lines, /Session cookie "sessionid" is missing HttpOnly/), lines.filter(l => /sessionid/.test(l)).join(' | '));
+      check('session cookie with no entropy is flagged', has(lines, /Session cookie "sessionid" has very low entropy/), lines.filter(l => /entropy/.test(l)).join(' | '));
+      check('analytics cookie is not flagged as a session', !has(lines, /Cookie "_ga"/), lines.filter(l => /_ga/.test(l)).join(' | '));
+    }
+
+    // ── CMS ────────────────────────────────────────────────────────────────
+    console.log('\n[cms] WordPress user API exposure is confirmed by its JSON shape');
+    {
+      const lines = await runModule(handler, 'cms', `${origin}/cms`, { framework: 'wordpress', aggressiveness: 'high' });
+      check('WordPress REST user exposure reported', has(lines, /\[HIGH\] WordPress REST API exposes user accounts/), lines.filter(l => /WordPress REST/.test(l)).join(' | '));
+    }
+
+    // ── 403 early exit ─────────────────────────────────────────────────────
+    console.log('\n[403-engine] an already-public page must not be called a bypass');
+    {
+      const lines = await runModule(handler, '403-engine', `${origin}/`);
+      check('public 200 page exits without a bypass claim', has(lines, /No authorization bypass is required|bypass engine targets 401\/403/), lines.filter(l => /bypass|HTTP 200/.test(l)).join(' | '));
+      check('no bypass success is emitted', !has(lines, /\[SUCCESS\]/), lines.filter(l => /\[SUCCESS\]/.test(l)).join(' | '));
+
+      const protectedPath = await runModule(handler, '403-engine', `${origin}/admin`, { strategy: 'headers', deadlineMs: 15000 });
+      check('403 wrapper runs the canonical core', has(protectedPath, /\[DONE\] 403 engine:/), protectedPath.filter(l => /DONE|ERROR/.test(l)).join(' | '));
+      check('403 wrapper surfaces the confirmed header bypass', has(protectedPath, /\[SUCCESS\] \[(?:HIGH|MEDIUM)\]/), protectedPath.filter(l => /SUCCESS|partial/i.test(l)).join(' | '));
+    }
+  } finally {
+    server.close();
+  }
+
+  console.log(`\n${passed} passed, ${failed} failed`);
+  if (failed > 0) {
+    console.log('\nFailures:');
+    failures.forEach(failure => console.log(`  - ${failure}`));
+    process.exitCode = 1;
+  }
+}
+
+main().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});

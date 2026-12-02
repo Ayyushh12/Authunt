@@ -8,20 +8,20 @@ const corsHeaders = {
   'Access-Control-Allow-Headers': 'authorization, content-type',
 };
 
-interface TechEvidence {
+export interface TechEvidence {
   signal: string;
   source: 'header' | 'html' | 'cookie' | 'js' | 'directory' | 'behavior';
   detail: string;
 }
 
-interface DetectedTechnology {
+export interface DetectedTechnology {
   name: string;
   confidence: number;
   evidence: TechEvidence[];
   category: 'cms' | 'framework' | 'server' | 'language' | 'hosting' | 'waf' | 'panel';
 }
 
-interface TechFingerprint {
+export interface TechFingerprint {
   server: string | null;
   backend: string | null;
   cms: string | null;
@@ -161,7 +161,7 @@ function applySignatureLayer(
 // MULTI-SIGNAL TECHNOLOGY DETECTION — v4
 // Each detection must have evidence trail and confidence %
 // ============================================================
-function detectTechnologies(html: string, headers: Record<string, string>, cookies: string): TechFingerprint {
+export function detectTechnologies(html: string, headers: Record<string, string>, cookies: string): TechFingerprint {
   const lowerHtml = html.toLowerCase();
   const detectedStack: DetectedTechnology[] = [];
   let server: string | null = null;

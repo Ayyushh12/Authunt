@@ -568,6 +568,53 @@ interface ContentVerdict {
   method: string;
 }
 
+export interface SensitivePayloadVerdict extends ContentVerdict {
+  category: SensitiveFileResult['category'];
+  entropy: number;
+  archive: string | null;
+}
+
+// Shared by the advanced "Modular Scan Loader" module so both engines apply
+// exactly the same content-proof rules instead of drifting apart.
+function inferSensitiveCategory(path: string): SensitiveFileResult['category'] {
+  const p = path.toLowerCase();
+  if (/(^|\/)\.(git|svn|hg|bzr)\//.test(p) || /(^|\/)cvs\//.test(p)) return 'git';
+  if (/\.(sql|sqlite3?|db|mdb|bson|rdb)$/.test(p) || /(dump|mysqldump|pg_dump)/.test(p)) return 'database';
+  if (/\.(bak|backup|old|orig|save|swp|zip|tar|tgz|gz|rar|7z|war)$/.test(p) || p.endsWith('~')) return 'backup';
+  if (/(^|\/)logs?\//.test(p) || /\.log$/.test(p) || /\/(access|error|debug)\.log/.test(p)) return 'log';
+  if (/\.env(\.|$)/.test(p) || /(credential|secret|password|htpasswd|id_rsa|\.npmrc|\.pypirc|\.aws\/|\.kube\/config)/.test(p)) return 'credentials';
+  if (/\.(ya?ml|ini|conf|config|toml|properties|xml)$/.test(p) || /(^|\/)(dockerfile|docker-compose|web\.config|appsettings)/.test(p)) return 'config';
+  if (/(^|\/)cgi(-bin)?\//.test(p)) return 'cgi';
+  if (/\.(php|phtml|asp|aspx|jsp|map|js)$/.test(p) || /(phpinfo|server-status|server-info)/.test(p)) return 'source';
+  return 'leak';
+}
+
+/**
+ * Validate an arbitrary path response with the sensitive-file content rules.
+ * Returns the full audit trail, so callers can show why a 200 was accepted or
+ * rejected instead of treating every 200 as an exposure.
+ */
+export function validateSensitivePayload(
+  path: string,
+  body: string,
+  bytes: Uint8Array,
+  contentType: string,
+  entropy?: number,
+): SensitivePayloadVerdict {
+  const category = inferSensitiveCategory(path);
+  const archive = detectArchiveMagic(bytes);
+  const actualEntropy = typeof entropy === 'number' ? entropy : calculateEntropy(body.slice(0, 2000));
+  const verdict = validateContent(
+    { path, category, severity: 'high' } as typeof sensitiveFilePaths[0],
+    body,
+    bytes,
+    archive,
+    contentType,
+    actualEntropy,
+  );
+  return { ...verdict, category, entropy: actualEntropy, archive };
+}
+
 // Category-specific content validation. This is the core of false-positive
 // reduction: a URL that merely returns 200 is not a finding unless the body
 // actually looks like the file it claims to be.

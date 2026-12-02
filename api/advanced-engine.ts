@@ -36,7 +36,7 @@ export default async function (req: VercelRequest, res: VercelResponse) {
             }
         });
 
-        if (webRes.body && typeof (webRes.body as any).getReader === 'function' && contentType === 'text/plain') {
+        if (webRes.body && typeof (webRes.body as any).getReader === 'function' && contentType?.startsWith('text/plain')) {
             // Stream the response
             res.setHeader('Transfer-Encoding', 'chunked');
             const reader = (webRes.body as ReadableStream).getReader();

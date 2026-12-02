@@ -18,7 +18,7 @@ interface FeatureInfo {
 
 interface Finding {
     id: string;
-    severity: 'critical' | 'high' | 'success' | 'warn';
+    severity: 'critical' | 'high' | 'medium' | 'low' | 'success' | 'warn';
     message: string;
     raw: string;
     timestamp: Date;
@@ -40,6 +40,8 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
     const abortRef = useRef<AbortController | null>(null);
     const scrollRef = useRef<HTMLDivElement>(null);
     const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+    const findingsCountRef = useRef(0);
+    const seenFindingsRef = useRef<Set<string>>(new Set());
 
     useEffect(() => {
         if (activeTab === 'terminal' && scrollRef.current) {
@@ -52,6 +54,8 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
     useEffect(() => {
         setLogs([]);
         setFindings([]);
+        findingsCountRef.current = 0;
+        seenFindingsRef.current.clear();
         setIsRunning(false);
         setElapsed(0);
         setConfig({});
@@ -90,6 +94,8 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
     const handleClear = useCallback(() => {
         setLogs([]);
         setFindings([]);
+        findingsCountRef.current = 0;
+        seenFindingsRef.current.clear();
         setElapsed(0);
     }, []);
 
@@ -120,26 +126,33 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
 
     const parseNewFinding = (line: string) => {
         let severity: Finding['severity'] | null = null;
-        if (line.includes('[FATAL]') || line.includes('[CRITICAL]')) severity = 'critical';
+        // Match the highest severity token anywhere in the line. A line such as
+        // "[SUCCESS] [HIGH] ..." is a high-severity finding, not a success.
+        if (/\[(?:CRITICAL(?:\s+[A-Z]+)?|FATAL)\]/i.test(line)) severity = 'critical';
         else if (line.includes('[HIGH]')) severity = 'high';
+        else if (line.includes('[MEDIUM]')) severity = 'medium';
+        else if (line.includes('[LOW]')) severity = 'low';
         else if (line.includes('[SUCCESS]')) severity = 'success';
-        else if (line.includes('[WARN]') && (line.includes('Bypass') || line.includes('Found'))) severity = 'warn';
+        else if (line.includes('[WARN]')) severity = 'warn';
 
         if (severity) {
-            // cleanup the prefix
-            const cleanMsg = line.replace(/.*\[(?:CRITICAL|FATAL|HIGH|SUCCESS|WARN|ACTIVE|INFO|DEBUG|DONE|TARGET|AI|LEAK)\].*?(?:\])?\s*/g, '').trim().replace(/^[│└├─\s]+/, '');
+            const cleanMsg = line
+                .replace(/^\s*(?:\[[A-Z][A-Z0-9 _-]*\]\s*)+/i, '')
+                .replace(/^[│└├─\s]+/, '')
+                .trim();
 
-            setFindings(prev => {
-                if (prev.some(p => p.message === cleanMsg)) return prev;
-                return [...prev, {
-                    id: Math.random().toString(36).substring(7),
-                    severity,
-                    message: cleanMsg,
-                    raw: line,
-                    timestamp: new Date(),
-                    category: inferCategory(cleanMsg)
-                }];
-            });
+            if (seenFindingsRef.current.has(cleanMsg)) return;
+            seenFindingsRef.current.add(cleanMsg);
+            findingsCountRef.current += 1;
+
+            setFindings(prev => [...prev, {
+                id: Math.random().toString(36).substring(7),
+                severity,
+                message: cleanMsg || line,
+                raw: line,
+                timestamp: new Date(),
+                category: inferCategory(cleanMsg)
+            }]);
             // Auto switch if finding is severe
             if (severity === 'critical' || severity === 'high') {
                 if (activeTab !== 'findings') setActiveTab('findings');
@@ -155,6 +168,8 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
         setIsRunning(true);
         setLogs([`[INFO] Initializing ${featureInfo.name} Engine...`, `[DEBUG] Live Target Acquired: ${url}`]);
         setFindings([]);
+        findingsCountRef.current = 0;
+        seenFindingsRef.current.clear();
         setActiveTab('terminal');
         const controller = new AbortController();
         abortRef.current = controller;
@@ -180,7 +195,7 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
                 lines.forEach(parseNewFinding);
             }
             toast.success(`Execution cycles completed.`);
-            if (findings.length > 0) setActiveTab('findings');
+            if (findingsCountRef.current > 0) setActiveTab('findings');
         } catch (error: any) {
             if (error.name === 'AbortError') {
                 setLogs(prev => [...prev, `[WARN] Execution forcefully aborted by operator.`]);
@@ -207,9 +222,9 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
                             <div className="flex flex-col">
                                 {wrapLabel('Mutation Depth')}
                                 <select className={selectClasses} value={config.depth || '2'} onChange={(e) => setConfig({ ...config, depth: e.target.value })} disabled={isRunning}>
-                                    <option value="1">L1 - Fast Surface (10s)</option>
-                                    <option value="2">L2 - Smart Mutation (1m)</option>
-                                    <option value="3">L3 - Deep Aggressive Mastery (5m)</option>
+                                    <option value="1">L1 - Fast Surface (~10s)</option>
+                                    <option value="2">L2 - Smart Mutation (~30s)</option>
+                                    <option value="3">L3 - Deep Aggressive Mastery (~50s cap)</option>
                                 </select>
                             </div>
                             <div className="flex flex-col">
@@ -290,7 +305,7 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
                         <div className="flex flex-col">
                             {wrapLabel('Cryptographic Attack Vector')}
                             <select className={selectClasses} value={config.attack || 'all'} onChange={(e) => setConfig({ ...config, attack: e.target.value })} disabled={isRunning}>
-                                <option value="all">Full Spectrum (alg:none, Confusion, Leak)</option>
+                                <option value="all">Full Spectrum (alg:none, empty signature, confusion)</option>
                                 <option value="none">alg:none & Weak Params only</option>
                                 <option value="confusion">Asymmetric to Symmetric Confusion (RS-&gt;HS)</option>
                             </select>
@@ -313,6 +328,7 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
                                 <option value="auto">Auto-Detect Stack</option>
                                 <option value="wordpress">Force WordPress Evaluation</option>
                                 <option value="drupal">Force Drupal Evaluation</option>
+                                <option value="joomla">Force Joomla Evaluation</option>
                             </select>
                         </div>
                     </div>
@@ -323,14 +339,14 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
                         <div className="flex flex-col">
                             {wrapLabel('Telemetry Trace Intensity')}
                             <select className={selectClasses} value={config.intensity || 'deep'} onChange={(e) => setConfig({ ...config, intensity: e.target.value })} disabled={isRunning}>
-                                <option value="deep">Deep (OOB SSTI & Weaponized CORS Audits)</option>
+                                <option value="deep">Deep (Template Injection & CORS Audits)</option>
                                 <option value="light">Light (Standard Method Enumeration Only)</option>
                             </select>
                         </div>
                         <div className="flex flex-col">
                             {wrapLabel('CORS Auditing Mode')}
-                            <select className={selectClasses} value={config.cors || 'aggressivel'} onChange={(e) => setConfig({ ...config, cors: e.target.value })} disabled={isRunning}>
-                                <option value="aggressivel">Aggressive Null Byte & Third-Party Origin Trusts</option>
+                            <select className={selectClasses} value={config.cors || 'aggressive'} onChange={(e) => setConfig({ ...config, cors: e.target.value })} disabled={isRunning}>
+                                <option value="aggressive">Aggressive (arbitrary & null Origin trust)</option>
                                 <option value="disabled">Disabled</option>
                             </select>
                         </div>
@@ -344,7 +360,7 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
                             <select className={selectClasses} value={config.tactic || 'unkeyed'} onChange={(e) => setConfig({ ...config, tactic: e.target.value })} disabled={isRunning}>
                                 <option value="unkeyed">Unkeyed Header Poisoning</option>
                                 <option value="delimiter">Path Delimiter Confusion (%00, ;, %2e)</option>
-                                <option value="smuggle">Cache Smuggling / Desync</option>
+                                <option value="smuggle">Cache Smuggling (informational only; no desync simulation)</option>
                             </select>
                         </div>
                     </div>
@@ -355,7 +371,7 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
                         <div className="flex flex-col">
                             {wrapLabel('Vulnerability Scope')}
                             <select className={selectClasses} value={config.scope || 'all'} onChange={(e) => setConfig({ ...config, scope: e.target.value })} disabled={isRunning}>
-                                <option value="all">Universal Check (2024 CISA KEVs)</option>
+                                <option value="all">All Curated Sensitive Paths</option>
                                 <option value="configs">Environment & Cloud Exposure (.env, .aws)</option>
                                 <option value="repo">Unsealed Repositories (.git/.svn)</option>
                             </select>
@@ -405,13 +421,22 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
                     {logs.map((log, i) => {
                         const lineType = getLineType(log);
 
-                        // Syntax highlight specific keywords in the log
+                        // Highlight keywords by splitting the text into React
+                        // nodes. Never inject target-controlled text as HTML.
                         const highlightLog = (text: string) => {
-                            let t = text;
-                            t = t.replace(/(HTTP \d{3})/g, '<span class="text-neutral-400 font-bold">$1</span>');
-                            t = t.replace(/(LIVE)/g, '<span class="text-emerald-400 font-black animate-pulse">$1</span>');
-                            t = t.replace(/(CRITICAL LEAK|FATAL|BLOCKED|ACCESS DENIED)/g, '<span class="text-red-400 font-black underline decoration-red-500/50">$1</span>');
-                            return <span dangerouslySetInnerHTML={{ __html: t }} />;
+                            const parts = text.split(/(HTTP \d{3}|CRITICAL LEAK|\bFATAL\b|\bBLOCKED\b|ACCESS DENIED|\bLIVE\b)/g);
+                            return parts.map((part, index) => {
+                                if (/^HTTP \d{3}$/.test(part)) {
+                                    return <span key={index} className="text-neutral-400 font-bold">{part}</span>;
+                                }
+                                if (part === 'LIVE') {
+                                    return <span key={index} className="text-emerald-400 font-black animate-pulse">{part}</span>;
+                                }
+                                if (/^(CRITICAL LEAK|FATAL|BLOCKED|ACCESS DENIED)$/.test(part)) {
+                                    return <span key={index} className="text-red-400 font-black underline decoration-red-500/50">{part}</span>;
+                                }
+                                return <span key={index}>{part}</span>;
+                            });
                         };
 
                         return (
@@ -502,7 +527,9 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
                                         const sevMap = {
                                             critical: { bg: 'bg-red-500/[0.03]', border: 'border-red-500/20', text: 'text-red-400', label: 'CRITICAL PAYLOAD' },
                                             high: { bg: 'bg-orange-500/[0.03]', border: 'border-orange-500/20', text: 'text-orange-400', label: 'HIGH RISK EXPLOIT' },
-                                            success: { bg: 'bg-emerald-500/[0.03]', border: 'border-emerald-500/20', text: 'text-emerald-400', label: 'ATTACK SUCCESS' },
+                                            medium: { bg: 'bg-amber-500/[0.03]', border: 'border-amber-500/20', text: 'text-amber-300', label: 'MEDIUM RISK' },
+                                            low: { bg: 'bg-slate-500/[0.03]', border: 'border-slate-500/20', text: 'text-slate-300', label: 'LOW RISK / OBSERVATION' },
+                                            success: { bg: 'bg-emerald-500/[0.03]', border: 'border-emerald-500/20', text: 'text-emerald-400', label: 'VERIFIED OBSERVATION' },
                                             warn: { bg: 'bg-yellow-500/[0.03]', border: 'border-yellow-500/20', text: 'text-yellow-400', label: 'ARCHITECTURAL FLAW' },
                                         };
                                         const S = sevMap[f.severity] || sevMap['warn'];
@@ -686,7 +713,9 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
                                     const sevMap = {
                                         critical: { bg: 'bg-red-500/[0.05]', border: 'border-red-500/20', text: 'text-red-400', label: 'CRITICAL PAYLOAD' },
                                         high: { bg: 'bg-orange-500/[0.05]', border: 'border-orange-500/20', text: 'text-orange-400', label: 'HIGH RISK EXPLOIT' },
-                                        success: { bg: 'bg-emerald-500/[0.05]', border: 'border-emerald-500/20', text: 'text-emerald-400', label: 'ATTACK SUCCESS' },
+                                        medium: { bg: 'bg-amber-500/[0.05]', border: 'border-amber-500/20', text: 'text-amber-300', label: 'MEDIUM RISK' },
+                                        low: { bg: 'bg-slate-500/[0.05]', border: 'border-slate-500/20', text: 'text-slate-300', label: 'LOW RISK / OBSERVATION' },
+                                        success: { bg: 'bg-emerald-500/[0.05]', border: 'border-emerald-500/20', text: 'text-emerald-400', label: 'VERIFIED OBSERVATION' },
                                         warn: { bg: 'bg-yellow-500/[0.05]', border: 'border-yellow-500/20', text: 'text-yellow-400', label: 'ARCHITECTURAL FLAW' },
                                     };
                                     const S = sevMap[f.severity] || sevMap['warn'];
@@ -725,6 +754,8 @@ const lineColors: Record<string, string> = {
     info: 'text-blue-400/90',
     active: 'text-violet-400',
     warn: 'text-amber-400',
+    medium: 'text-amber-300',
+    low: 'text-slate-300',
     success: 'text-emerald-400 font-bold',
     debug: 'text-muted-foreground/60',
     done: 'text-cyan-400 font-bold shadow-cyan-500/50',
@@ -737,10 +768,12 @@ const lineColors: Record<string, string> = {
 
 function getLineType(log: string): string {
     if (log.startsWith('  └─') || log.startsWith('  ├─') || log.startsWith('  ')) return 'indent';
-    if (log.includes('[SUCCESS]')) return 'success';
-    if (log.includes('[FATAL]')) return 'error';
-    if (log.includes('[CRITICAL]')) return 'error';
+    if (/\[(?:CRITICAL(?:\s+[A-Z]+)?|FATAL)\]/.test(log)) return 'error';
     if (log.includes('[ERROR]')) return 'error';
+    if (log.includes('[HIGH]')) return 'error';
+    if (log.includes('[MEDIUM]')) return 'medium';
+    if (log.includes('[LOW]')) return 'low';
+    if (log.includes('[SUCCESS]')) return 'success';
     if (log.includes('[WARN]')) return 'warn';
     if (log.includes('[ACTIVE]')) return 'active';
     if (log.includes('[INFO]')) return 'info';

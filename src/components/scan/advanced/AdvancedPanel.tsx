@@ -19,23 +19,23 @@ const advancedFeatures = [
     },
     {
         id: 'csrf', name: 'CSRF Token Tracker', icon: GlobeLock, severity: 'high',
-        desc: 'Anti-CSRF validation testing',
-        tags: ['Form Parsing', 'Token Detection', 'SameSite']
+        desc: 'Differential token enforcement & CORS testing',
+        tags: ['Form Parsing', 'Token Diff', 'CORS']
     },
     {
         id: 'waf', name: 'WAF Detection & Bypass', icon: Network, severity: 'high',
-        desc: 'Identify and trace Web Application Firewalls',
+        desc: 'Signature discovery & block-calibrated evasion',
         tags: ['Cloudflare', 'AWS', 'Akamai', 'Imperva', 'F5']
     },
     {
         id: 'nessus', name: 'Modular Scan Loader', icon: Combine, severity: 'critical',
-        desc: 'Regex-based multi-pattern matching',
+        desc: 'Content-validated sensitive file discovery',
         tags: ['.env', '.git', 'phpinfo', 'actuator']
     },
     {
         id: 'timestamp', name: 'Timestamp Injector', icon: Clock, severity: 'medium',
-        desc: 'Cache busting & temporal condition checks',
-        tags: ['Cache-Control', 'ETag', 'Pragma']
+        desc: 'Cache poisoning, deception & PURGE analysis',
+        tags: ['Cache Poisoning', 'Deception', 'PURGE']
     },
     {
         id: 'cookie', name: 'Cookie & Auth Fetcher', icon: FileKey, severity: 'high',
@@ -49,23 +49,23 @@ const advancedFeatures = [
     },
     {
         id: 'rate-limit', name: '429 Rate-Limit Bypasser', icon: Wrench, severity: 'medium',
-        desc: 'Jitter & proxy evasion tactics',
-        tags: ['Burst Test', '429 Detect', 'IP Spoof']
+        desc: 'Burst testing & control-paired header bypass',
+        tags: ['Burst Test', '429 Detect', 'X-Forwarded-For']
     },
     {
         id: 'captcha', name: 'CAPTCHA Detection', icon: Fingerprint, severity: 'low',
-        desc: 'Identify challenges & human-verification',
+        desc: 'Engine discovery & empty-token enforcement test',
         tags: ['reCAPTCHA', 'hCaptcha', 'Turnstile']
     },
     {
         id: 'jwt', name: 'DPoP/JWT/OAuth Detector', icon: Lock, severity: 'high',
-        desc: 'Token extraction & claim inspection',
+        desc: 'Claim review, alg:none & confusion tests',
         tags: ['JWT', 'OAuth', 'OIDC', 'alg:none']
     },
     {
         id: 'logger', name: 'Event Logger', icon: History, severity: 'medium',
-        desc: 'Comprehensive event tracing',
-        tags: ['HSTS', 'CSP', 'X-Frame', '8 Methods']
+        desc: 'Method matrix, injection evaluation & CORS tracing',
+        tags: ['Method Matrix', 'TRACE/XST', 'SSTI', 'Open Redirect', 'CORS']
     },
 ];
 
