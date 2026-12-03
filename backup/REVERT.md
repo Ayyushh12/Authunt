@@ -146,6 +146,55 @@ git revert --no-edit 33e999e
 The baseline tag `pre-advanced-engine` points at `1a52cfe`, the previous HEAD
 before this change set.
 
+## Advanced engine UI/UX pass
+
+| Item | Value |
+| --- | --- |
+| Baseline commit | `344ef01` — *docs(backup): record advanced-engine change set and revert path* |
+| Improvement commit | `5219901` — *feat(advanced-ui): align the advanced panel with the evidence contract* |
+| Files | `src/components/scan/advanced/AdvancedScan.tsx`, `AdvancedPanel.tsx` |
+
+What this pass changes:
+
+- **Severity contract in the UI**: critical/high/medium/low are shown as
+  *Confirmed*, `WARN` as *Needs review*, and `SUCCESS` as a *Verified
+  observation*. Counts, filters and search use that split, so an observation is
+  never presented as a vulnerability.
+- **Findings cards** show the class label, category, timestamp, copy action and
+  collapsible raw evidence. Results export as a Markdown report grouped by
+  severity plus the raw log.
+- **Honest empty states** distinguish idle, running, completed with zero
+  confirmed findings, stopped and failed. Each repeats the module's evidence
+  rule and known limit.
+- **Collapsible setup**: target + options auto-collapse when a run starts and
+  stay available through a compact target strip; the terminal keeps real room.
+- **Module metadata**: each module exposes its time budget and evidence rule
+  from the registry in `AdvancedPanel.tsx`.
+- **Accurate controls**: added the real `burst` control for the rate-limit
+  module and removed the fake generic *execution mode* selector for modules
+  that take no options.
+- **Streaming correctness**: log lines are buffered across chunk boundaries, so
+  a partial line can no longer be mis-parsed as a finding.
+- **Safer terminal**: auto-scroll only follows when the operator is at the
+  bottom, with a *Jump to latest* control. A scan no longer steals the terminal
+  mid-run; it opens Findings when confirmed results exist and otherwise shows a
+  completion toast.
+- **Fullscreen**: rendered through `createPortal` to `<body>` (the glass card's
+  backdrop filter was clipping it) and hidden until there is output.
+- **Layout**: the module list becomes a real side column at `>=900px` instead of
+  a clipped horizontal scroller.
+
+Verification after the pass: `npx tsc --noEmit -p tsconfig.app.json`,
+`npm run build`, `npm test`, and `scripts/e2e-advanced-engine.ts` (34/34). The
+UI was also exercised in the running app against the fuzzer and the cookie
+analyzer on a local mock origin.
+
+To revert **only** this UI pass after it has been committed:
+
+```powershell
+git revert --no-edit 5219901
+```
+
 To revert everything to the original v4.1 baseline (destructive):
 
 ```powershell
@@ -170,6 +219,10 @@ accuracy work.
 `git revert 33e999e` reverts only the advanced-engine rebuild (calibration layer,
 12 modules, dispatcher, advanced UI changes, advanced harness) and keeps all
 earlier scan/recon/403 work.
+
+`git revert 5219901` reverts only the advanced UI/UX pass (severity contract,
+filters, empty states, collapsible setup, line-buffered streaming, auto-scroll,
+fullscreen portal) and keeps the calibrated modules intact.
 
 The snapshot files are byte-for-byte copies of the baseline versions. They were
 verified with SHA-256 before any edits.
