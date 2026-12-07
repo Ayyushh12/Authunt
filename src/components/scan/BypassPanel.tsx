@@ -35,6 +35,8 @@ interface BypassStats {
     lowConfidence?: number;
     falsePositivesFiltered?: number;
     controlProbes?: number;
+    reverified?: number;
+    unstableFiltered?: number;
     categories: {
         headerInjection: number;
         pathManipulation: number;
@@ -70,6 +72,12 @@ const categoryColors: Record<string, string> = {
     'Bug Bounty Tips': 'text-lime-300 bg-lime-400/10 border-lime-400/20',
     'Header Duplication': 'text-violet-300 bg-violet-400/10 border-violet-400/20',
     'Absolute URI': 'text-sky-200 bg-sky-300/10 border-sky-300/20',
+    'Deep Encoding': 'text-orange-200 bg-orange-300/10 border-orange-300/20',
+    'CRLF Injection': 'text-red-300 bg-red-400/10 border-red-400/20',
+    'API Versioning': 'text-blue-300 bg-blue-400/10 border-blue-400/20',
+    'Auth Forgery': 'text-rose-200 bg-rose-300/10 border-rose-300/20',
+    'WAF Evasion': 'text-fuchsia-300 bg-fuchsia-400/10 border-fuchsia-400/20',
+    'Range Abuse': 'text-cyan-300 bg-cyan-400/10 border-cyan-400/20',
 };
 
 export function BypassPanel() {
@@ -435,7 +443,7 @@ export function BypassPanel() {
                 </div>
 
                 <div className="flex flex-wrap gap-1.5">
-                    {['IP Spoofing', 'URL Override', 'Path Manipulation', 'Unicode Normalization', 'Semicolon Injection', 'HTTP Method', 'Sub-path Fuzzing', 'Multi-Header Combo', 'Header Smuggling', 'User-Agent', 'Cache Busting'].map(cat => (
+                    {['IP Spoofing', 'URL Override', 'Host Override', 'Path Manipulation', 'Deep Encoding', 'Unicode Normalization', 'Semicolon Injection', 'Mid-path Injection', 'HTTP Method', 'Method Override', 'Sub-path Fuzzing', 'Multi-Header Combo', 'Header Duplication', 'Header Smuggling', 'User-Agent', 'Bug Bounty Tips', 'Cache Busting'].map(cat => (
                         <span key={cat} className={cn('px-2 py-0.5 rounded-md text-[9px] font-medium border', categoryColors[cat] || 'text-muted-foreground bg-muted/20 border-border')}>
                             {cat}
                         </span>
@@ -493,9 +501,19 @@ export function BypassPanel() {
                 </div>
             )}
 
-            {!isRunning && stats && (stats.falsePositivesFiltered ?? 0) > 0 && (
-                <div className="text-[10px] text-muted-foreground text-center -mt-1">
-                    {stats.falsePositivesFiltered} catch-all response{(stats.falsePositivesFiltered ?? 0) === 1 ? '' : 's'} filtered by control probes
+            {!isRunning && stats && ((stats.falsePositivesFiltered ?? 0) > 0 || (stats.reverified ?? 0) > 0) && (
+                <div className="text-[10px] text-muted-foreground text-center -mt-1 space-y-0.5">
+                    {(stats.falsePositivesFiltered ?? 0) > 0 && (
+                        <div>
+                            {stats.falsePositivesFiltered} catch-all response{(stats.falsePositivesFiltered ?? 0) === 1 ? '' : 's'} filtered by control probes
+                        </div>
+                    )}
+                    {(stats.reverified ?? 0) > 0 && (
+                        <div>
+                            {stats.reverified} high/medium finding{(stats.reverified ?? 0) === 1 ? '' : 's'} re-verified
+                            {(stats.unstableFiltered ?? 0) > 0 ? ` · ${stats.unstableFiltered} unstable response${(stats.unstableFiltered ?? 0) === 1 ? '' : 's'} rejected` : ''}
+                        </div>
+                    )}
                 </div>
             )}
 
