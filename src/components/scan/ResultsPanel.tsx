@@ -1,11 +1,11 @@
-import { ScanResult, SensitiveFileResult, RedirectHop } from '@/types/scan';
+import { ScanResult, SensitiveFileResult, RedirectHop, PathInsight } from '@/types/scan';
 import {
   ExternalLink, Copy, Check, Shield, ChevronDown, ChevronUp, Lock, KeyRound,
   ArrowRight, FileText, Cpu, Brain, AlertTriangle, FileWarning, ShieldAlert,
   Eye, EyeOff, Radar
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
-import { useState, useRef, useCallback } from 'react';
+import { useState, useRef, useCallback, useMemo } from 'react';
 import gsap from 'gsap';
 import { useGSAP } from '@gsap/react';
 import { toast } from 'sonner';
@@ -17,6 +17,7 @@ interface ResultsPanelProps {
   results: ScanResult[];
   sensitiveFiles?: SensitiveFileResult[];
   scanMode?: 'admin' | 'files' | 'both';
+  pathInsights?: PathInsight[];
 }
 
 // Source icon and label
@@ -124,11 +125,16 @@ function getSeverityBadge(severity: string): { label: string; className: string 
   }
 }
 
-export function ResultsPanel({ results, sensitiveFiles = [], scanMode = 'both' }: ResultsPanelProps) {
+export function ResultsPanel({ results, sensitiveFiles = [], scanMode = 'both', pathInsights = [] }: ResultsPanelProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [expandedPaths, setExpandedPaths] = useState<Set<string>>(new Set());
   const [openTiers, setOpenTiers] = useState<Set<string>>(new Set(['verified', 'probable', 'critical', 'high']));
   const [showDetails, setShowDetails] = useState(true);
+
+  const insightByPath = useMemo(
+    () => new Map(pathInsights.map(insight => [insight.path, insight])),
+    [pathInsights],
+  );
 
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -219,6 +225,7 @@ export function ResultsPanel({ results, sensitiveFiles = [], scanMode = 'both' }
     const confidence = result.confidenceScore || 0;
     const badge = getClassificationBadge(result);
     const sourceDisplay = getSourceDisplay(result.source);
+    const insight = insightByPath.get(result.path);
 
     return (
       <motion.div
@@ -368,11 +375,31 @@ export function ResultsPanel({ results, sensitiveFiles = [], scanMode = 'both' }
                 <strong>Method:</strong> {result.validationMethod}
               </div>
             )}
+
+            {insight && (
+              <div className="rounded-md border border-primary/15 bg-primary/[0.04] p-2 space-y-1">
+                <div className="text-[10px] font-bold text-primary">Why it matters</div>
+                <p className="text-[10px] leading-relaxed text-muted-foreground">{insight.whyItMatters}</p>
+                {insight.verify.length > 0 && (
+                  <div className="pt-1">
+                    <div className="text-[10px] font-bold text-foreground/70">How to verify</div>
+                    <ol className="mt-0.5 space-y-0.5">
+                      {insight.verify.map((step, index) => (
+                        <li key={index} className="flex gap-1.5 text-[10px] text-muted-foreground">
+                          <span className="shrink-0 font-mono text-primary/70">{index + 1}.</span>
+                          <span>{step}</span>
+                        </li>
+                      ))}
+                    </ol>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
       </motion.div>
     );
-  }, [expandedPaths, copiedId, showDetails, renderValidationSignals]);
+  }, [expandedPaths, copiedId, showDetails, renderValidationSignals, insightByPath]);
 
   // ─── Sensitive file card ─────────────────
   const renderSensitiveFileCard = (file: SensitiveFileResult) => {

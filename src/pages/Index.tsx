@@ -14,9 +14,10 @@ import { AdvancedPanel } from '@/components/scan/advanced/AdvancedPanel';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useScan } from '@/hooks/useScan';
 import { generatePDFReport } from '@/lib/pdfExport';
-import { FileText, Shield, AlertTriangle, Cpu, Settings2, Zap, Lock, Globe, Key, Eye, EyeOff, Terminal as TerminalIcon } from 'lucide-react';
+import { FileText, Shield, AlertTriangle, Cpu, Settings2, Zap, Lock, Globe, Key, Eye, EyeOff, Terminal as TerminalIcon, Loader2, CheckCircle2, XCircle } from 'lucide-react';
 import { toast } from 'sonner';
 import { useSettingsStore } from '@/store/settings';
+import { localApi } from '@/lib/api';
 import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/lib/utils';
 
@@ -29,6 +30,36 @@ const Index = () => {
   const [showGeminiKey, setShowGeminiKey] = useState(false);
   const [showGroqKey, setShowGroqKey] = useState(false);
   const [mobileScannerTab, setMobileScannerTab] = useState<'control' | 'terminal' | 'results'>('control');
+  const [aiProbes, setAiProbes] = useState<Array<{ id: string; label: string; configured: boolean; ok: boolean; model: string; latencyMs: number; error?: string }> | null>(null);
+  const [testingAi, setTestingAi] = useState(false);
+
+  const testAiProviders = async () => {
+    setTestingAi(true);
+    setAiProbes(null);
+    try {
+      const { data, error } = await localApi.invoke('ai-health', {
+        body: {
+          probe: true,
+          apiKeys: { gemini: geminiApiKey, groq: groqApiKey, nvidia: nvidiaApiKey },
+        },
+      });
+      if (error || !data?.probes) {
+        toast.error('AI provider test failed', { description: 'The backend did not return a probe result.' });
+        return;
+      }
+      setAiProbes(data.probes);
+      const working = data.probes.filter((probe: any) => probe.ok).length;
+      if (working > 0) {
+        toast.success(`${working} AI provider${working === 1 ? '' : 's'} reachable`);
+      } else {
+        toast.error('No AI provider is reachable', { description: 'Check the key and model, or leave the fields empty to use the server keys.' });
+      }
+    } catch (probeError: any) {
+      toast.error(`AI provider test failed: ${probeError?.message || 'unknown error'}`);
+    } finally {
+      setTestingAi(false);
+    }
+  };
 
   const isActive = useMemo(() =>
     ['fingerprinting', 'baseline', 'generating', 'scanning', 'intel', 'sensitive', 'analyzing'].includes(state.status),
@@ -141,6 +172,7 @@ const Index = () => {
             results={state.foundPaths}
             sensitiveFiles={state.sensitiveFiles}
             scanMode={state.scanMode}
+            pathInsights={state.analysis?.pathInsights}
           />
           <AnalysisCard
             analysis={state.analysis}
@@ -402,7 +434,7 @@ const Index = () => {
                 </div>
                 <div>
                   <p className="text-sm font-medium text-foreground">NVIDIA NIM Key</p>
-                  <p className="text-[10px] text-muted-foreground">Llama 3.3 70B Fallback</p>
+                  <p className="text-[10px] text-muted-foreground">Optional third fallback</p>
                 </div>
               </div>
               <div className="flex items-center gap-2 flex-1 max-w-[200px]">
@@ -422,12 +454,49 @@ const Index = () => {
               </div>
             </div>
             
-            <div className="flex justify-end pt-2">
+            {aiProbes && (
+              <div className="grid gap-2 sm:grid-cols-3">
+                {aiProbes.map((probe) => (
+                  <div
+                    key={probe.id}
+                    className={cn(
+                      'rounded-lg border p-2.5',
+                      probe.ok
+                        ? 'border-emerald-500/25 bg-emerald-500/5'
+                        : probe.configured
+                          ? 'border-rose-500/25 bg-rose-500/5'
+                          : 'border-border/30 bg-muted/10',
+                    )}
+                  >
+                    <div className="flex items-center gap-1.5">
+                      {probe.ok
+                        ? <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                        : <XCircle className={cn('h-3.5 w-3.5', probe.configured ? 'text-rose-400' : 'text-muted-foreground/40')} />}
+                      <span className="text-[11px] font-semibold text-foreground">{probe.label}</span>
+                    </div>
+                    <p className="mt-1 truncate font-mono text-[9.5px] text-muted-foreground" title={probe.error || probe.model}>
+                      {probe.ok
+                        ? `${probe.model} · ${probe.latencyMs}ms`
+                        : probe.configured
+                          ? (probe.error || 'Probe failed')
+                          : 'Not configured'}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="flex flex-col gap-3 pt-2 sm:flex-row sm:items-center sm:justify-between">
+              <p className="text-[10px] leading-snug text-muted-foreground">
+                Keys save automatically in this browser. A live test sends a two-token JSON prompt to each configured provider.
+              </p>
               <button
-                onClick={() => toast.success('API Keys saved securely to local storage!')}
-                className="px-4 py-2 bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-bold rounded-lg shadow-sm transition-all flex items-center gap-2"
+                onClick={testAiProviders}
+                disabled={testingAi}
+                className="shrink-0 px-4 py-2 bg-primary hover:bg-primary/90 disabled:opacity-60 text-primary-foreground text-xs font-bold rounded-lg shadow-sm transition-all flex items-center justify-center gap-2"
               >
-                Save Configuration
+                {testingAi ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Zap className="w-3.5 h-3.5" />}
+                {testingAi ? 'Testing providers…' : 'Test AI providers'}
               </button>
             </div>
           </div>

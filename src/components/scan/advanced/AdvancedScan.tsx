@@ -4,9 +4,11 @@ import {
     Terminal, Play, Square, Copy, Trash2, Download, Settings2, ShieldAlert,
     Crosshair, Activity, Maximize2, Minimize2, Database, Key, Globe, FileCode,
     Info, ShieldCheck, ArrowDown, Search, CheckCircle2, AlertTriangle, XCircle, Clock,
-    ChevronDown
+    ChevronDown, Sparkles, RefreshCw, Loader2
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { localApi } from '@/lib/api';
+import { useSettingsStore } from '@/store/settings';
 import { toast } from 'sonner';
 
 export interface FeatureInfo {
@@ -37,6 +39,30 @@ interface Finding {
     timestamp: Date;
     category: 'auth' | 'data' | 'network' | 'code' | 'general';
 }
+
+interface FindingAssessment {
+    id: string;
+    impact: string;
+    verification: string[];
+    remediation: string[];
+    confidence: 'low' | 'medium' | 'high';
+}
+
+interface TriagePayload {
+    aiAssisted: boolean;
+    degraded: boolean;
+    provider: string;
+    model: string;
+    latencyMs: number;
+    cached: boolean;
+    scope: string;
+    overview: string;
+    priority: string;
+    nextSteps: string[];
+    assessments: FindingAssessment[];
+}
+
+type TriageState = 'idle' | 'loading' | 'ready' | 'unavailable';
 
 const SEVERITY_META: Record<Severity, {
     label: string;
@@ -81,7 +107,7 @@ function CategoryIcon({ category, className }: { category: Finding['category']; 
     }
 }
 
-function FindingCard({ finding, onCopy }: { finding: Finding; onCopy: (finding: Finding) => void }) {
+function FindingCard({ finding, assessment, onCopy }: { finding: Finding; assessment?: FindingAssessment; onCopy: (finding: Finding) => void }) {
     const meta = SEVERITY_META[finding.severity] ?? SEVERITY_META.warn;
     return (
         <div className={cn(
@@ -111,6 +137,58 @@ function FindingCard({ finding, onCopy }: { finding: Finding; onCopy: (finding: 
             <p className="break-words text-[13px] font-semibold leading-relaxed tracking-wide text-white/90">
                 {finding.message}
             </p>
+
+            {assessment && finding.severity !== 'success' && (
+                <div className="mt-3 space-y-2 rounded-lg border border-primary/15 bg-primary/[0.03] p-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                        <Sparkles className="h-3.5 w-3.5 text-primary/80" />
+                        <span className="text-[10px] font-black uppercase tracking-wider text-primary/90">Triage guidance</span>
+                        <span className={cn(
+                            'rounded border px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider',
+                            assessment.confidence === 'high'
+                                ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-400'
+                                : assessment.confidence === 'medium'
+                                    ? 'border-amber-500/25 bg-amber-500/10 text-amber-300'
+                                    : 'border-border/40 bg-muted/20 text-muted-foreground',
+                        )}>
+                            {assessment.confidence} confidence
+                        </span>
+                    </div>
+                    <p className="text-[11.5px] leading-relaxed text-muted-foreground">{assessment.impact}</p>
+
+                    {assessment.verification.length > 0 && (
+                        <details open>
+                            <summary className="cursor-pointer select-none text-[10px] font-bold uppercase tracking-wider text-foreground/60 hover:text-foreground">
+                                How to verify ({assessment.verification.length})
+                            </summary>
+                            <ol className="mt-1.5 space-y-1">
+                                {assessment.verification.map((step, index) => (
+                                    <li key={index} className="flex gap-2 text-[11px] leading-snug text-muted-foreground/90">
+                                        <span className="shrink-0 font-mono text-primary/70">{index + 1}.</span>
+                                        <span>{step}</span>
+                                    </li>
+                                ))}
+                            </ol>
+                        </details>
+                    )}
+
+                    {assessment.remediation.length > 0 && (
+                        <details>
+                            <summary className="cursor-pointer select-none text-[10px] font-bold uppercase tracking-wider text-foreground/60 hover:text-foreground">
+                                Fix ({assessment.remediation.length})
+                            </summary>
+                            <ul className="mt-1.5 space-y-1">
+                                {assessment.remediation.map((step, index) => (
+                                    <li key={index} className="flex gap-2 text-[11px] leading-snug text-muted-foreground/90">
+                                        <span className="mt-[6px] h-1 w-1 shrink-0 rounded-full bg-primary/60" />
+                                        <span>{step}</span>
+                                    </li>
+                                ))}
+                            </ul>
+                        </details>
+                    )}
+                </div>
+            )}
 
             <details className="group mt-3">
                 <summary className="cursor-pointer select-none text-[10px] font-bold uppercase tracking-wider text-muted-foreground/60 transition-colors hover:text-muted-foreground">
@@ -145,6 +223,8 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
 
     const [elapsed, setElapsed] = useState(0);
     const [pinned, setPinned] = useState(true);
+    const [triage, setTriage] = useState<TriagePayload | null>(null);
+    const [triageState, setTriageState] = useState<TriageState>('idle');
 
     const abortRef = useRef<AbortController | null>(null);
     const scrollRef = useRef<HTMLDivElement>(null);
@@ -153,6 +233,8 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
     const seenFindingsRef = useRef<Set<string>>(new Set());
     const activeTabRef = useRef(activeTab);
     const pinnedRef = useRef(true);
+    const findingsRef = useRef<Finding[]>([]);
+    const runTokenRef = useRef(0);
 
     useEffect(() => {
         activeTabRef.current = activeTab;
@@ -170,6 +252,9 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
     useEffect(() => {
         setLogs([]);
         setFindings([]);
+        findingsRef.current = [];
+        setTriage(null);
+        setTriageState('idle');
         setRunState('idle');
         confirmedCountRef.current = 0;
         seenFindingsRef.current.clear();
@@ -198,6 +283,14 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
         }
         return () => { if (timerRef.current) clearInterval(timerRef.current); };
     }, [isRunning]);
+
+    const assessmentById = useMemo(() => {
+        const map = new Map<string, FindingAssessment>();
+        for (const assessment of triage?.assessments ?? []) {
+            map.set(assessment.id, assessment);
+        }
+        return map;
+    }, [triage]);
 
     const counts = useMemo(() => {
         let confirmed = 0;
@@ -250,6 +343,9 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
     const handleClear = useCallback(() => {
         setLogs([]);
         setFindings([]);
+        findingsRef.current = [];
+        setTriage(null);
+        setTriageState('idle');
         setRunState('idle');
         confirmedCountRef.current = 0;
         seenFindingsRef.current.clear();
@@ -265,9 +361,19 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
     }, [logs]);
 
     const copyFinding = useCallback((finding: Finding) => {
-        navigator.clipboard.writeText(finding.raw);
+        const assessment = triage?.assessments.find(item => item.id === finding.id);
+        const parts = [finding.raw];
+        if (assessment) {
+            parts.push('', `Impact: ${assessment.impact}`, '', 'Verification:');
+            assessment.verification.forEach((step, index) => parts.push(`${index + 1}. ${step}`));
+            if (assessment.remediation.length > 0) {
+                parts.push('', 'Remediation:');
+                assessment.remediation.forEach(step => parts.push(`- ${step}`));
+            }
+        }
+        navigator.clipboard.writeText(parts.join('\n'));
         toast.success('Finding copied to clipboard');
-    }, []);
+    }, [triage]);
 
     const handleExport = useCallback(() => {
         const report = [
@@ -285,6 +391,21 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
             `- Verified observations: ${counts.observation}`,
             `- Log lines: ${logs.length}`,
             '',
+            ...(triage ? [
+                '## AI triage',
+                '',
+                `- Provider: ${triage.provider} / ${triage.model}${triage.cached ? ' (cached)' : ''}`,
+                `- Scope: ${triage.scope}`,
+                `- Mode: ${triage.aiAssisted ? 'AI-assisted, evidence-grounded' : 'Deterministic fallback (no model output used)'}`,
+                '',
+                triage.overview,
+                '',
+                `**Priority:** ${triage.priority}`,
+                '',
+                ...(triage.nextSteps.length > 0
+                    ? ['**Next steps:**', '', ...triage.nextSteps.map(step => `- ${step}`), '']
+                    : []),
+            ] : []),
             '## Findings',
             '',
             ...(findings.length === 0
@@ -292,14 +413,31 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
                 : findings
                     .slice()
                     .sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity])
-                    .map(f => [
-                        `### ${SEVERITY_META[f.severity]?.label ?? f.severity}: ${f.message}`,
-                        '',
-                        '```',
-                        f.raw,
-                        '```',
-                        '',
-                    ].join('\n'))),
+                    .map(f => {
+                        const assessment = triage?.assessments.find(item => item.id === f.id);
+                        return [
+                            `### ${SEVERITY_META[f.severity]?.label ?? f.severity}: ${f.message}`,
+                            '',
+                            ...(assessment && f.severity !== 'success'
+                                ? [
+                                    `**Impact:** ${assessment.impact}`,
+                                    '',
+                                    '**Verification:**',
+                                    '',
+                                    ...assessment.verification.map((step, index) => `${index + 1}. ${step}`),
+                                    '',
+                                    '**Remediation:**',
+                                    '',
+                                    ...assessment.remediation.map(step => `- ${step}`),
+                                    '',
+                                ]
+                                : []),
+                            '```',
+                            f.raw,
+                            '```',
+                            '',
+                        ].join('\n');
+                    })),
             '',
             '## Raw log',
             '',
@@ -317,7 +455,7 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
         a.click();
         URL.revokeObjectURL(url);
         toast.success('Report exported');
-    }, [featureInfo.id, featureInfo.name, targetUrl, runState, counts, findings, logs, featureId]);
+    }, [featureInfo.id, featureInfo.name, targetUrl, runState, counts, findings, logs, featureId, triage]);
 
     const inferCategory = (msg: string): Finding['category'] => {
         const m = msg.toLowerCase();
@@ -354,21 +492,60 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
                 if (activeTabRef.current !== 'findings') setNewFindings(n => n + 1);
             }
 
-            setFindings(prev => [...prev, {
+            const nextFinding: Finding = {
                 id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
                 severity,
                 message: cleanMsg || line,
                 raw: line,
                 timestamp: new Date(),
                 category: inferCategory(cleanMsg),
-            }]);
+            };
+            findingsRef.current = [...findingsRef.current, nextFinding];
+            setFindings(findingsRef.current);
         }
     };
+
+    const requestTriage = useCallback(async (token: number, target: string) => {
+        const list = findingsRef.current;
+        if (list.length === 0) {
+            setTriageState('idle');
+            return;
+        }
+        setTriageState('loading');
+        const settings = useSettingsStore.getState();
+        const { data, error } = await localApi.invoke('advanced-ai', {
+            body: {
+                featureId,
+                targetUrl: target,
+                findings: list.map(finding => ({
+                    id: finding.id,
+                    severity: finding.severity,
+                    message: finding.message,
+                    raw: finding.raw,
+                })),
+                apiKeys: {
+                    gemini: settings.geminiApiKey,
+                    groq: settings.groqApiKey,
+                    nvidia: settings.nvidiaApiKey,
+                },
+            },
+        });
+        // A newer run invalidates this response.
+        if (token !== runTokenRef.current) return;
+        if (error || !data) {
+            setTriage(null);
+            setTriageState('unavailable');
+            return;
+        }
+        setTriage(data as TriagePayload);
+        setTriageState('ready');
+    }, [featureId]);
 
     const handleStart = async () => {
         if (!targetUrl) { toast.error('Enter a target URL'); return; }
         let url = targetUrl.trim();
         if (!url.startsWith('http://') && !url.startsWith('https://')) url = `https://${url}`;
+        setTargetUrl(url);
 
         setIsRunning(true);
         setRunState('running');
@@ -376,6 +553,11 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
         setConfigOpen(false);
         setLogs([`[INFO] Initializing ${featureInfo.name} engine...`, `[DEBUG] Live target acquired: ${url}`]);
         setFindings([]);
+        findingsRef.current = [];
+        setTriage(null);
+        setTriageState('idle');
+        runTokenRef.current += 1;
+        const runToken = runTokenRef.current;
         setFilter('all');
         setQuery('');
         setNewFindings(0);
@@ -422,6 +604,10 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
             if (buffer.trim()) consumeLines([buffer]);
 
             setRunState('done');
+            // Grounded AI triage runs after the evidence is complete; it can
+            // never add findings and the deterministic guidance is already
+            // present if the provider is unavailable.
+            void requestTriage(runToken, url);
             if (confirmedCountRef.current > 0) {
                 setActiveTab('findings');
             } else {
@@ -818,6 +1004,106 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
         );
     };
 
+    const renderTriagePanel = () => {
+        if (counts.total === 0) return null;
+
+        if (triageState === 'idle') {
+            return (
+                <div className="mb-3 flex flex-wrap items-center gap-2 rounded-xl border border-border/30 bg-black/30 px-3 py-2 text-[11px] text-muted-foreground">
+                    <Sparkles className="h-3.5 w-3.5 text-primary/70" />
+                    <span>AI triage has not run for this result set.</span>
+                    <button
+                        type="button"
+                        onClick={() => void requestTriage(runTokenRef.current, targetUrl)}
+                        className="ml-auto rounded-md border border-primary/30 bg-primary/10 px-2 py-1 text-[10px] font-bold text-primary transition-colors hover:bg-primary/20"
+                    >
+                        Run triage
+                    </button>
+                </div>
+            );
+        }
+
+        if (triageState === 'loading') {
+            return (
+                <div className="mb-3 flex items-center gap-2 rounded-xl border border-primary/20 bg-primary/[0.04] px-3 py-2.5 text-[11px] text-muted-foreground">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
+                    <span>Reviewing {counts.total} finding{counts.total === 1 ? '' : 's'} with the AI provider. Evidence and severity are never changed.</span>
+                </div>
+            );
+        }
+
+        if (triageState === 'unavailable' || !triage) {
+            return (
+                <div className="mb-3 flex flex-wrap items-center gap-2 rounded-xl border border-border/30 bg-black/30 px-3 py-2 text-[11px] text-muted-foreground">
+                    <AlertTriangle className="h-3.5 w-3.5 text-amber-400" />
+                    <span>AI triage is unavailable. The deterministic guidance below is still valid.</span>
+                    <button
+                        type="button"
+                        onClick={() => void requestTriage(runTokenRef.current, targetUrl)}
+                        className="ml-auto inline-flex items-center gap-1 rounded-md border border-border/40 px-2 py-1 text-[10px] font-bold text-foreground transition-colors hover:border-primary/30"
+                    >
+                        <RefreshCw className="h-3 w-3" /> Retry
+                    </button>
+                </div>
+            );
+        }
+
+        return (
+            <div className="mb-3 rounded-xl border border-primary/20 bg-gradient-to-br from-primary/[0.06] to-transparent p-3">
+                <div className="flex flex-wrap items-center gap-2">
+                    <Sparkles className="h-3.5 w-3.5 text-primary" />
+                    <span className="text-[10px] font-black uppercase tracking-wider text-primary">AI triage</span>
+                    <span className={cn(
+                        'rounded border px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider',
+                        triage.aiAssisted
+                            ? 'border-primary/25 bg-primary/10 text-primary'
+                            : 'border-border/40 bg-muted/20 text-muted-foreground',
+                    )}>
+                        {triage.aiAssisted ? 'Grounded' : 'Deterministic'}
+                    </span>
+                    <span className="font-mono text-[9.5px] text-muted-foreground/60">
+                        {triage.aiAssisted ? `${triage.provider} · ${triage.model}` : 'no model output used'}
+                        {triage.cached ? ' · cached' : ''}
+                    </span>
+                    <button
+                        type="button"
+                        onClick={() => void requestTriage(runTokenRef.current, targetUrl)}
+                        title="Refresh AI triage"
+                        className="ml-auto rounded p-1 text-muted-foreground/50 transition-colors hover:bg-white/5 hover:text-foreground"
+                    >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                    </button>
+                </div>
+
+                <p className="mt-2 text-[11px] font-semibold text-foreground/70">{triage.scope}</p>
+                <p className="mt-1 text-[11.5px] leading-relaxed text-muted-foreground">{triage.overview}</p>
+                {triage.priority && (
+                    <p className="mt-2 text-[11.5px] leading-relaxed text-foreground/85">
+                        <span className="font-bold text-primary/90">Priority: </span>{triage.priority}
+                    </p>
+                )}
+                {triage.nextSteps.length > 0 && (
+                    <details className="mt-2">
+                        <summary className="cursor-pointer select-none text-[10px] font-bold uppercase tracking-wider text-muted-foreground/70 hover:text-foreground">
+                            Next steps ({triage.nextSteps.length})
+                        </summary>
+                        <ol className="mt-1.5 space-y-1">
+                            {triage.nextSteps.map((step, index) => (
+                                <li key={index} className="flex gap-2 text-[11px] leading-snug text-muted-foreground">
+                                    <span className="shrink-0 font-mono text-primary/70">{index + 1}.</span>
+                                    <span>{step}</span>
+                                </li>
+                            ))}
+                        </ol>
+                    </details>
+                )}
+                <p className="mt-2 border-t border-white/5 pt-2 text-[9.5px] leading-snug text-muted-foreground/50">
+                    AI triage explains the evidence; it cannot add findings, raise severity, or invent URLs/CVEs. Rejected model output falls back to deterministic rules.
+                </p>
+            </div>
+        );
+    };
+
     const renderFindings = (fullscreen: boolean) => {
         const noConfirmed = counts.confirmed === 0;
 
@@ -891,6 +1177,8 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
                                 </div>
                             </div>
 
+                            {renderTriagePanel()}
+
                             {visibleFindings.length === 0 ? (
                                 <div className="flex min-h-[30vh] flex-col items-center justify-center text-center text-muted-foreground/50">
                                     <Search className="mb-3 h-8 w-8 opacity-30" />
@@ -906,7 +1194,12 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
                             ) : (
                                 <div className={cn('grid gap-3', fullscreen ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1')}>
                                     {visibleFindings.map(finding => (
-                                        <FindingCard key={finding.id} finding={finding} onCopy={copyFinding} />
+                                        <FindingCard
+                                            key={finding.id}
+                                            finding={finding}
+                                            assessment={assessmentById.get(finding.id)}
+                                            onCopy={copyFinding}
+                                        />
                                     ))}
                                 </div>
                             )}

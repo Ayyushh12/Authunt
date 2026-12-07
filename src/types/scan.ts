@@ -145,6 +145,22 @@ export interface ScanResult {
   contentPreview?: string;
 }
 
+export interface PathInsight {
+  path: string;
+  whyItMatters: string;
+  verify: string[];
+}
+
+export interface AnalysisAiMeta {
+  assisted: boolean;
+  provider: string;
+  model: string;
+  latencyMs: number;
+  cached: boolean;
+  degraded: boolean;
+  reason?: string;
+}
+
 export interface ScanAnalysis {
   riskLevel: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
   confidenceScore: number;
@@ -159,6 +175,8 @@ export interface ScanAnalysis {
   attackSurfaceScore?: number;
   vulnerabilityChains?: string[];
   zeroDay?: string[];
+  pathInsights?: PathInsight[];
+  ai?: AnalysisAiMeta;
 }
 
 export interface WordlistGeneration {
