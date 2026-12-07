@@ -1,8 +1,8 @@
 # Revert Guide — Security Engine Improvements
 
 This folder is the safety net for the changes made to the 403 bypasser, login
-intruder, admin finder, sensitive-file finder, and AI analysis. Nothing here is
-imported by the app at runtime.
+intruder, admin finder, sensitive-file finder, advanced modules, and AI analysis.
+Nothing here is imported by the app at runtime.
 
 ## Change sets
 
@@ -16,6 +16,7 @@ imported by the app at runtime.
 | Advanced security engine (12 modules) | `1a52cfe` | `33e999e` |
 | AI accuracy layer (provider + triage) | `f620dc5` | `74325c5` → `e85add8` |
 | 403 precision (shape-aware controls) | `6af72c3` | `ad86af1` → `df75aef` |
+| Payload corpus wiring (advanced modules) | `8166e78` | `3edfcb1` → `7087553` |
 
 ## Baseline (403 bypasser & login intruder)
 
@@ -158,7 +159,7 @@ git revert --no-edit 3b4620e
 | Baseline commit | `1a52cfe` — *docs(backup): record whole-site recon change set and revert path* |
 | Improvement commit | `33e999e` — *feat(advanced): rebuild all 12 advanced modules on a calibrated evidence engine* |
 | Git tag | `pre-advanced-engine` |
-| Verification harness | `scripts/e2e-advanced-engine.ts` (34 checks, offline mock origin) |
+| Verification harness | `scripts/e2e-advanced-engine.ts` (43 checks, offline mock origin) |
 | New shared layer | `server/src/lib/http-calibration.ts` |
 | New modules | `server/src/advanced/shared.ts` + 12 module files |
 
@@ -248,6 +249,63 @@ To revert **only** this UI pass after it has been committed:
 git revert --no-edit 5219901
 ```
 
+## Payload corpus wiring (advanced modules)
+
+| Item | Value |
+| --- | --- |
+| Baseline commit | `8166e78` — *docs(bypass): correct harness origin/check documentation* |
+| Corpus + auth commit | `3edfcb1` — *feat(advanced): curated payload corpus for JWT, CSRF, rate-limit and cache tests* |
+| Discovery commit | `2aefa02` — *feat(advanced): corpus-driven WAF evasion, CMS paths, file discovery and hidden parameters* |
+| Harness commit | `3df4899` — *test(advanced): cover corpus-driven JWT, CSRF, rate-limit, cache, fuzzer and file checks* |
+| UI commit | `7087553` — *feat(ui): describe the corpus-driven module behavior and evidence rules* |
+| Verification harness | `scripts/e2e-advanced-engine.ts` (43 checks, offline mock origin) |
+| New data file | `server/src/lib/payload-corpus.ts` |
+| Reference corpus | `PayloadsAllTheThings-master/` (gitignored, data only) |
+
+What this change set adds:
+
+- **Curated corpus, not a bulk import.** `payload-corpus.ts` distils the
+  PayloadsAllTheThings folders (plus byp4xx and HackTricks for 403-shaped
+  data) into attributed lists for hidden parameters, method override, client-IP
+  headers, unkeyed cache headers, cache-deception suffixes and path variants,
+  CSRF token placeholders/origins/methods, JWT alg:none variants, weak secrets,
+  kid injections and privilege claims, WAF payloads/encoders, and
+  SCM/secret/management/CMS discovery paths.
+- **JWT**: alg:none casing variants, offline weak-HS256 recovery (curated list
+  plus host/product-derived guesses, no online brute force), privilege-claim
+  re-signing after a secret is recovered, and kid path-traversal/SQL/command
+  probes. x5u/x5c/crit remain observations, and off-origin JWKS is never
+  fetched.
+- **CSRF**: blank, omitted, duplicated and literal `null` token variants, plus a
+  foreign `Origin`/`Referer` check on a proven unsigned success. A missing token
+  alone is still a review item, and destructive actions are never submitted.
+- **Rate limit**: 21 forwarding/client-IP headers and POST/HEAD/OPTIONS method
+  evasion. Every bypass still needs a still-limited control request at the same
+  moment.
+- **Cache**: 12 unkeyed headers, 12 deception suffixes and 10 cache-key path
+  variants, all behind the existing same-key replay + cache-hit requirement.
+- **WAF**: 12 payloads with per-kind evidence markers, an encoder corpus, a
+  secondary mutation and multipart encapsulation. A reflected payload is never
+  called a bypass.
+- **CMS / sensitive / wordlist**: WordPress backup-config probes and capped,
+  sorted management paths; SCM, secret, management and CMS corpus paths added to
+  the loader, `scan-sensitive-files.ts` and the wordlist tiers. The canonical
+  content validator still decides what is a finding.
+- **Fuzzer**: corpus discovery seeds plus bounded hidden-parameter discovery at
+  depth 2+. Each candidate must differ from **two** random-parameter controls, so
+  a page that echoes every query key is not reported.
+- **UI**: module metadata and config notes now describe the new behavior and
+  evidence rules.
+
+To revert **only** this change set after it has been committed:
+
+```powershell
+git revert --no-edit 7087553 3df4899 2aefa02 3edfcb1
+```
+
+(Revert newest first. The corpus file is introduced by `3edfcb1`, so reverting
+that commit also removes `server/src/lib/payload-corpus.ts`.)
+
 ## AI accuracy layer (provider + grounded triage)
 
 | Item | Value |
@@ -334,6 +392,11 @@ fullscreen portal) and keeps the calibrated modules intact.
 (provider rewrite, sanitizers, grounded triage, provider health, grounded
 callers, AI UI) and keeps all scanner/recon/advanced-engine work intact.
 
+`git revert 7087553 3df4899 2aefa02 3edfcb1` reverts only the payload-corpus
+wiring (corpus data file, JWT/CSRF/rate-limit/cache and WAF/CMS/fuzzer/file
+wiring, harness checks, UI copy) and keeps the calibrated engines and the 403
+precision work intact.
+
 The snapshot files are byte-for-byte copies of the baseline versions. They were
 verified with SHA-256 before any edits.
 
@@ -419,7 +482,7 @@ $env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-scan-accuracy.t
 # Recon accuracy: crawl, Wappalyzer signatures, wordlist data, dir listing (21 checks)
 $env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-recon-accuracy.ts
 
-# Advanced engine: 12 modules, false-positive traps + planted true positives (34 checks)
+# Advanced engine: 12 modules, false-positive traps + planted true positives (43 checks)
 $env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-advanced-engine.ts
 
 # AI layer: JSON mode, cascade, breaker, cache, sanitizers, grounding (44 checks)
@@ -433,12 +496,16 @@ provider, identical prompts are cached, invented URLs/CVEs/IDs are stripped, a
 provider outage degrades to deterministic guidance, and the scan-analysis
 endpoint cannot inflate the risk level, confidence or attack-surface score.
 
-An advanced-engine run must find the planted `.env`, `.git/HEAD`, cache poison,
-`alg:none`/empty-signature bypass, evaluated SSTI, unsigned CSRF form, empty
-CAPTCHA token, `X-Forwarded-For` rate-limit bypass and WordPress user API, while
-**not** reporting the soft-404 shell, static assets, marketing "49", reflected
-SSTI, token-enforced forms, enforced CAPTCHA, strict rate limiter, strict WAF,
-wildcard CORS, or public JWT endpoints.
+An advanced-engine run must find the planted `.env`, `.git/HEAD`,
+`/.azure/credentials`, cache poison, `X-Forwarded-Prefix` poison,
+`alg:none`/empty-signature bypass, recovered weak HS256 secret, kid
+path-traversal injection, evaluated SSTI, unsigned CSRF form, blank/omitted/
+duplicate-token CSRF bypass, empty CAPTCHA token, `X-Forwarded-For` and
+`X-Real-IP` rate-limit bypass, debug hidden parameter and WordPress user API,
+while **not** reporting the soft-404 shell, static assets, marketing "49",
+reflected SSTI, token-enforced forms, enforced CAPTCHA, strict rate limiter,
+strict WAF, wildcard CORS, public JWT endpoints, or a page that echoes every
+query key.
 
 A recon-accuracy run must detect WordPress/Next.js/ASP.NET from real structural
 signals, must **not** detect a CMS from marketing copy, must find the robots,
