@@ -15,6 +15,7 @@ imported by the app at runtime.
 | Whole-site recon (crawl/tech/paths) | `2572b67` | `3b4620e` |
 | Advanced security engine (12 modules) | `1a52cfe` | `33e999e` |
 | AI accuracy layer (provider + triage) | `f620dc5` | `74325c5` → `e85add8` |
+| 403 precision (shape-aware controls) | `6af72c3` | `ad86af1` → `a74f745` |
 
 ## Baseline (403 bypasser & login intruder)
 
@@ -63,6 +64,55 @@ To revert **only** the 403-accuracy change after it has been committed:
 ```powershell
 git revert --no-edit 09226a7
 ```
+
+## Baseline (403 precision — shape-aware controls)
+
+| Item | Value |
+| --- | --- |
+| Baseline commit | `6af72c3` — *chore: ignore downloaded reference corpus* |
+| Engine commit | `ad86af1` — *feat(bypass): shape-aware 403 controls, curated payloads, stable re-verification* |
+| UI commit | `a74f745` — *feat(ui): surface 403 re-verification, unstable rejections and new categories* |
+| Verification harness | `scripts/e2e-403-bypass.ts` (31 checks, 8 mock origins) |
+| New data file | `server/src/lib/403-payloads.ts` |
+| Reference corpus | `PayloadsAllTheThings-master/` (gitignored, data only) |
+
+To revert this change set after it has been committed:
+
+```powershell
+git revert --no-edit ad86af1 a74f745
+```
+
+What this change set fixes and adds:
+
+- **Shape-aware control probes.** Every encoded, case-flipped, unicode,
+  semicolon, mid-path, end-path, backup-suffix and route-override payload now
+  carries a `pathTransform`. The control request re-applies the same transform
+  to a random path. Previously encoded variants were calibrated against a plain
+  path, which both invented bypasses on normalizer catch-alls and hid real
+  bypasses when the encoded control resolved too. Encoded `X-Original-URL` /
+  `X-Rewrite-URL` values use `pathHeaders` for the same reason.
+- **Query shape preserved in controls.** URL-based techniques that rely on a
+  query parameter (`?_method=GET`, cache busters) keep that query on the random
+  control path instead of dropping it, so a query-triggered catch-all is filtered.
+- **Curated supplemental payloads** (`server/src/lib/403-payloads.ts`) from
+  PayloadsAllTheThings (Reverse Proxy Misconfigurations, Web Cache Deception,
+  Virtual Hosts, Insecure Source Code Management), byp4xx, nomore403 and
+  HackTricks: expanded IP headers/values (IPv4-mapped IPv6, trailing dot/comma,
+  decimal/octal/hex), routing headers, host authority confusion (`@`), method
+  override headers plus `_method` query/body tunnelling, method+client-IP combos,
+  mid/end path tokens and backup/VCS suffixes.
+- **Content-aware confidence.** A 200 that exposes administrative/data language
+  is promoted; a marketing/generic page is demoted even when its title changed.
+- **Stable re-verification.** High/medium 200 findings are re-requested once
+  (cached by response shape). A second response that is 401/403/5xx or has a
+  materially different body is rejected, so intermittent edge 200s and rate
+  limiter artefacts cannot ship as confident bypasses.
+- **Calibration budget is fail-closed.** Once the 240-probe control budget is
+  exhausted, an uncalibrated candidate is dropped rather than reported.
+- Harness now covers: shape-aware encoded/case/unicode catch-all (0 false
+  positives), POST body `_method=GET` tunnelling, IPv4-mapped IPv6 loopback
+  spoofing, and an origin that serves admin HTML exactly once (re-verification
+  must reject it).
 
 ## Baseline (whole-site recon)
 
@@ -357,7 +407,8 @@ All harnesses run fully offline against ephemeral `127.0.0.1` mock servers, so
 they need no network access and no API keys:
 
 ```powershell
-# 403 accuracy: secure origin, catch-all, login wall, soft-404 (22 checks)
+# 403 accuracy: secure origin, catch-all, login wall, soft-404,
+# encoded catch-all, method tunnelling, IPv6 spoof, unstable 200 (31 checks)
 $env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-403-bypass.ts
 
 # Scan accuracy: admin finder, sensitive files, tech fingerprint, wordlists (30 checks)
@@ -393,9 +444,10 @@ sitemap and JS endpoints, must count a directory listing as a finding, and must
 **not** report an empty SPA shell as an admin panel.
 
 A 403-accuracy run must show `A found real bypasses`, all technique checks
-passing, and **zero** successes for the catch-all, login-wall and soft-404
-origins. Any success on those origins means the control-probe calibration
-regressed and the scanner is producing false positives.
+passing, and **zero** successes for the catch-all, login-wall, soft-404,
+encoded/case/unicode catch-all and one-off-200 origins. Any success on those
+origins means the control-probe calibration or re-verification regressed and the
+scanner is producing false positives.
 
 ## Notes
 
