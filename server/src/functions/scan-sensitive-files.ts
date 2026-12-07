@@ -1,6 +1,7 @@
 
 
 import { EXTRA_SENSITIVE_PATHS } from '../lib/recon-data.js';
+import { CORPUS_DISCOVERY_PATHS } from '../lib/payload-corpus.js';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -1295,6 +1296,11 @@ export const handler = async (req: Request): Promise<Response> => {
               keywords: p.keywords,
               minSize: p.minSize,
               maxSize: p.maxSize,
+            })),
+            ...CORPUS_DISCOVERY_PATHS.map(p => ({
+              path: p.path,
+              category: inferSensitiveCategory(p.path),
+              severity: p.severity,
             })),
             ...dynamicPaths,
           ];

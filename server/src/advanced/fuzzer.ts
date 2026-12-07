@@ -1,5 +1,6 @@
 import { callAI, parseAIJson } from '../ai-provider.js';
 import { sanitizePathCandidate } from '../lib/ai-sanitize.js';
+import { CORPUS_DISCOVERY_PATHS, HIDDEN_PARAMETERS } from '../lib/payload-corpus.js';
 import {
   type LogFn,
   type Target,
@@ -77,6 +78,99 @@ function extractLinks(html: string, origin: string): string[] {
   return paths;
 }
 
+// Parameters that are part of every normal URL. Seeing them change the page is
+// not a discovery, so they are only reported when they disclose a marker.
+const COMMON_PARAMETER = /^(?:id|ids|q|query|search|page|limit|offset|sort|order|filter|type|kind|format|lang|language|ref|source|from|to|callback|jsonp|url|uri|redirect|return|next|dest|destination|continue|file|filename|path|folder|dir|document|template|theme|view|module|action|method|user|username|uid|account|email|role|roles|token|auth|key|api_key|apikey|nonce|sig|signature|expires|exp|page_size|per_page|state|status|active|enabled|disabled)$/i;
+
+const PARAMETER_MARKERS: Array<{ pattern: RegExp; severity: 'high' | 'medium'; label: string }> = [
+  { pattern: /SQL syntax|mysql_|mysqli|PostgreSQL.*ERROR|ORA-\d{4,5}|SQLite3?::|unclosed quotation mark/i, severity: 'high', label: 'SQL error output' },
+  { pattern: /Traceback \(most recent call last\)|DEBUG\s*=\s*True|stack trace|at [\w.$]+\([^)]*\.java:\d+\)/i, severity: 'medium', label: 'debug/stack-trace output' },
+  { pattern: /root:x:0:0:/i, severity: 'high', label: 'local file content' },
+  { pattern: /(?:AWS_ACCESS_KEY_ID|SECRET_KEY|DATABASE_URL|DB_PASSWORD)\s*=/i, severity: 'high', label: 'environment variable disclosure' },
+];
+
+function parameterValue(name: string): string {
+  if (/^(?:url|uri|redirect|return|next|dest|destination|continue|target|callback|jsonp)$/i.test(name)) {
+    return 'https://authunt-param.example/';
+  }
+  if (/^(?:file|filename|path|folder|dir|document|template|include|load|import)$/i.test(name)) {
+    return 'authunt-probe.txt';
+  }
+  if (/^(?:host|domain|ip)$/i.test(name)) return '127.0.0.1';
+  if (/^(?:cmd|command|exec|execute|shell|ping|query|q|search)$/i.test(name)) return 'authunt-probe';
+  if (/^(?:format|output|type|kind)$/i.test(name)) return 'json';
+  return '1';
+}
+
+/**
+ * Query-parameter discovery with a paired control. A parameter only counts
+ * when the response differs from both the untouched page and a random
+ * parameter of the same shape, which filters cache-busters and pages that echo
+ * every query key.
+ */
+async function discoverParameters(target: Target, log: LogFn, cal: Calibration, deadline: number, depth: string): Promise<number> {
+  if (Date.now() >= deadline - 2000) return 0;
+  const baseline = cal.target || cal.root;
+  if (!baseline) return 0;
+
+  const nonce = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  const controlUrl = (suffix: string) => appendQuery(target.url.toString(), `authunt_ctrl_${nonce}_${suffix}`, '1');
+  const [controlA, controlB] = await Promise.all([
+    request(controlUrl('a'), { timeoutMs: 4000 }),
+    request(controlUrl('b'), { timeoutMs: 4000 }),
+  ]);
+  if (!controlA || !controlB) return 0;
+  // Two controls let us subtract the page's own query-echo behaviour. A page
+  // that reflects every parameter name will differ between A and B by exactly
+  // as much as it differs from the probe, so it is not a discovery.
+  const controlDelta = 1 - similarity(controlA, controlB);
+
+  const params = HIDDEN_PARAMETERS
+    .filter(name => !new RegExp(`[?&]${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}=`, 'i').test(target.path))
+    .slice(0, depth === '3' ? 56 : 28);
+
+  log(`[ACTIVE] Parameter discovery: ${params.length} candidates against ${target.path} (paired random-parameter controls)`);
+  const limit = Math.min(deadline, Date.now() + 9000);
+  const hits = await mapPool(params, 5, limit, async name => {
+    const value = parameterValue(name);
+    const res = await request(appendQuery(target.url.toString(), name, value), { timeoutMs: 4000 });
+    if (!res || res.status < 200 || res.status >= 300) return null;
+    if (isSoft404(res, cal)) return null;
+    if (similarity(res, baseline) >= 0.97) return null;
+    const probeDelta = Math.min(
+      1 - similarity(res, controlA),
+      1 - similarity(res, controlB),
+    );
+    if (probeDelta < 0.06) return null;
+    if (probeDelta <= controlDelta + 0.03) return null;
+    return { name, value, res };
+  });
+
+  const ordered = hits.sort((a, b) => {
+    const rank = (entry: typeof a) => {
+      const marker = PARAMETER_MARKERS.find(m => m.pattern.test(entry.res.text || ''));
+      return marker ? (marker.severity === 'high' ? 0 : 1) : 2;
+    };
+    return rank(a) - rank(b);
+  });
+
+  let reported = 0;
+  for (const hit of ordered) {
+    if (reported >= 12) break;
+    const marker = PARAMETER_MARKERS.find(entry => entry.pattern.test(hit.res.text || ''));
+    if (marker) {
+      reported++;
+      log(`[${marker.severity.toUpperCase()}] Hidden parameter "${hit.name}" triggered ${marker.label} | ?${hit.name}=${encodeURIComponent(hit.value)} | ${describeResponse(hit.res)}`);
+      continue;
+    }
+    if (COMMON_PARAMETER.test(hit.name)) continue;
+    reported++;
+    log(`[SUCCESS] Hidden parameter "${hit.name}" changed the response compared with the random-parameter control | ?${hit.name}=${encodeURIComponent(hit.value)} | ${describeResponse(hit.res)}`);
+  }
+  if (reported === 0) log(`[INFO] No query parameter produced a response distinct from both the baseline and the random control.`);
+  return reported;
+}
+
 export async function runFuzzer(target: Target, log: LogFn, opt: Record<string, any>): Promise<void> {
   const depth = String(opt.depth || '2');
   const budget = depth === '1' ? 12_000 : depth === '3' ? 48_000 : 30_000;
@@ -94,6 +188,13 @@ export async function runFuzzer(target: Target, log: LogFn, opt: Record<string, 
   log(`[DEBUG] Baseline: root ${cal.root ? `HTTP ${cal.root.status} ${cal.root.bytes.length}B` : 'unreachable'}, target ${cal.target ? `HTTP ${cal.target.status}` : 'unreachable'}${cal.catchAll ? ', catch-all 200 shell detected' : ''}`);
 
   const bases = new Set<string>(STATIC_SEEDS);
+  // Curated source-control, secret, management and CMS paths from the
+  // PayloadsAllTheThings corpus. Each candidate is still gated by the same
+  // calibration/content proof as every other fuzzer path.
+  for (const entry of CORPUS_DISCOVERY_PATHS) {
+    const clean = entry.path.replace(/^\/+|\/+$/g, '');
+    if (clean) bases.add(clean);
+  }
   const paths = new Set<string>([target.path.split('?')[0]]);
 
   // ── robots.txt ──
@@ -205,6 +306,8 @@ export async function runFuzzer(target: Target, log: LogFn, opt: Record<string, 
   const cap = depth === '1' ? 220 : depth === '3' ? 900 : 500;
   const planned = uniquePaths.slice(0, cap);
   log(`[ACTIVE] Testing ${planned.length} paths with ${Math.max(1, Math.min(Number(opt.threads) || 20, 50))} workers...`);
+  // Reserve the tail of the budget for parameter discovery at depth 2+.
+  const pathDeadline = depth === '1' ? deadline : Math.max(Date.now() + 5000, deadline - 7000);
 
   let tested = 0;
   let live = 0;
@@ -214,7 +317,7 @@ export async function runFuzzer(target: Target, log: LogFn, opt: Record<string, 
   let rateLimited = 0;
   const seen = new Set<string>();
 
-  const results = await mapPool(planned, Math.max(1, Math.min(Number(opt.threads) || 20, 50)), deadline, async path => {
+  const results = await mapPool(planned, Math.max(1, Math.min(Number(opt.threads) || 20, 50)), pathDeadline, async path => {
     const res = await request(`${target.origin}${path}`, { timeoutMs: 4500, maxBytes: 1_500_000 });
     tested++;
     if (!res) return null;
@@ -260,7 +363,11 @@ export async function runFuzzer(target: Target, log: LogFn, opt: Record<string, 
   });
 
   // Detect a catch-all site explicitly so the summary explains the filtering.
+  let parameterHits = 0;
+  if (depth !== '1') {
+    parameterHits = await discoverParameters(target, log, cal, deadline, depth);
+  }
   const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
-  log(`[DONE] Fuzzer complete in ${elapsed}s: ${tested} tested, ${live} live, ${protectedCount} protected, ${redirects} redirects, ${filtered} soft-404/shell filtered${rateLimited ? `, ${rateLimited} rate-limited` : ''}.`);
+  log(`[DONE] Fuzzer complete in ${elapsed}s: ${tested} tested, ${live} live, ${protectedCount} protected, ${redirects} redirects, ${filtered} soft-404/shell filtered${parameterHits ? `, ${parameterHits} parameter observation(s)` : ''}${rateLimited ? `, ${rateLimited} rate-limited` : ''}.`);
   if (results.length === 0) log(`[INFO] No non-shell endpoints were confirmed. This is a valid result, not an engine failure.`);
 }

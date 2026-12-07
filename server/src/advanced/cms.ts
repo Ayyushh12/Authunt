@@ -1,5 +1,6 @@
 import { detectTechnologies } from '../functions/fingerprint-tech.js';
 import { validateSensitivePayload } from '../functions/scan-sensitive-files.js';
+import { CMS_PATHS, MANAGEMENT_PATHS } from '../lib/payload-corpus.js';
 import {
   type LogFn,
   type Target,
@@ -47,7 +48,9 @@ async function checkWordPress(target: Target, log: LogFn, aggressive: boolean, c
       }
     }
 
-    const backups = ['/wp-config.php.bak', '/wp-config.php.old', '/wp-config.php~'];
+    const backups = CMS_PATHS.wordpress
+      .filter(entry => /wp-config\.php/.test(entry.path))
+      .map(entry => entry.path);
     for (const path of backups) {
       if (Date.now() >= deadline) break;
       const res = await request(`${target.origin}${path}`, { timeoutMs: 4000 });
@@ -97,12 +100,20 @@ async function checkJoomla(target: Target, log: LogFn): Promise<number> {
 
 async function checkGenericExposures(target: Target, log: LogFn, cal: Calibration, deadline: number): Promise<number> {
   let findings = 0;
+  const severityRank: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
+  const seen = new Set<string>();
   const checks = [
-    { path: '/actuator/env', severity: 'HIGH' },
-    { path: '/actuator/health', severity: 'LOW' },
-    { path: '/server-status', severity: 'MEDIUM' },
-    { path: '/phpinfo.php', severity: 'MEDIUM' },
-  ];
+    ...MANAGEMENT_PATHS,
+    { path: '/actuator/health', severity: 'low' as const },
+  ]
+    .filter(entry => {
+      if (seen.has(entry.path)) return false;
+      seen.add(entry.path);
+      return true;
+    })
+    .sort((a, b) => severityRank[a.severity] - severityRank[b.severity])
+    .slice(0, 18);
+
   for (const check of checks) {
     if (Date.now() >= deadline) break;
     const res = await request(`${target.origin}${check.path}`, { timeoutMs: 4000 });
@@ -111,7 +122,7 @@ async function checkGenericExposures(target: Target, log: LogFn, cal: Calibratio
     const verdict = validateSensitivePayload(check.path, res.body, res.bytes, res.contentType);
     if (verdict.valid) {
       findings++;
-      log(`[${check.severity}] ${check.path} exposed | ${verdict.reason} | ${sanitizePreview(res.body, 180)}`);
+      log(`[${check.severity.toUpperCase()}] ${check.path} exposed | ${verdict.reason} | ${sanitizePreview(res.body, 180)}`);
     }
   }
 

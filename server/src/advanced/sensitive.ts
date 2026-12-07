@@ -1,4 +1,5 @@
 import { EXTRA_SENSITIVE_PATHS } from '../lib/recon-data.js';
+import { CMS_PATHS, MANAGEMENT_PATHS, SCM_PATHS, SECRET_PATHS } from '../lib/payload-corpus.js';
 import { validateSensitivePayload } from '../functions/scan-sensitive-files.js';
 import {
   type LogFn,
@@ -39,6 +40,25 @@ function probesFor(scope: string | undefined): Probe[] {
     { path: '/terraform.tfstate', category: 'credentials', severity: 'critical' },
     { path: '/.kube/config', category: 'credentials', severity: 'critical' },
   );
+
+  // Curated corpus additions (source-control metadata, cloud/CI secrets and
+  // management interfaces). The same content validator decides whether any of
+  // these is real, so a bare 200 is still never a finding.
+  for (const item of SCM_PATHS) {
+    all.push({ path: item.path, category: 'git', severity: item.severity });
+  }
+  for (const item of SECRET_PATHS) {
+    all.push({ path: item.path, category: 'credentials', severity: item.severity });
+  }
+  for (const item of MANAGEMENT_PATHS) {
+    all.push({ path: item.path, category: 'config', severity: item.severity });
+  }
+  for (const entries of Object.values(CMS_PATHS)) {
+    for (const item of entries) {
+      const category = /wp-config|settings\.php|configuration\.php/.test(item.path) ? 'backup' : 'leak';
+      all.push({ path: item.path, category, severity: item.severity });
+    }
+  }
 
   const unique = new Map<string, Probe>();
   for (const probe of all) unique.set(probe.path, probe);

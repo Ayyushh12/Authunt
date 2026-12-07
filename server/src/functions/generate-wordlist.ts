@@ -6,6 +6,12 @@ import {
   EXTRA_SENSITIVE_PATHS,
   techPathsFor,
 } from '../lib/recon-data.js';
+import {
+  CMS_PATHS,
+  MANAGEMENT_PATHS,
+  SCM_PATHS,
+  SECRET_PATHS,
+} from '../lib/payload-corpus.js';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -529,12 +535,28 @@ export const handler = async (req: Request): Promise<Response> => {
     // The curated recon set (built from SecLists, nuclei-templates and CMS
     // default layouts) is merged in so the scanner always covers the paths that
     // actually answer in the wild, even when the AI provider is unavailable.
+    const corpusCms = Object.values(CMS_PATHS).flat();
+    const corpusCmsHigh = corpusCms
+      .filter(p => p.severity === 'critical' || p.severity === 'high')
+      .map(p => p.path);
+    const corpusCmsLow = corpusCms
+      .filter(p => p.severity === 'medium' || p.severity === 'low')
+      .map(p => p.path);
+    const corpusManagementHigh = MANAGEMENT_PATHS
+      .filter(p => p.severity === 'critical' || p.severity === 'high')
+      .map(p => p.path);
+    const corpusManagementLow = MANAGEMENT_PATHS
+      .filter(p => p.severity === 'medium' || p.severity === 'low')
+      .map(p => p.path);
+
     let tier1Paths = [...staticTier1, ...ADMIN_PATHS.high];
-    let tier2Paths = [...staticTier2, ...ADMIN_PATHS.medium];
-    let tier3Paths = [...staticTier3, ...ADMIN_PATHS.low];
+    let tier2Paths = [...staticTier2, ...ADMIN_PATHS.medium, ...corpusCmsHigh, ...corpusManagementHigh];
+    let tier3Paths = [...staticTier3, ...ADMIN_PATHS.low, ...corpusCmsLow, ...corpusManagementLow];
     let tier4Paths = [
       ...sensitiveFilePaths,
       ...EXTRA_SENSITIVE_PATHS.map(p => p.path),
+      ...SCM_PATHS.map(p => p.path),
+      ...SECRET_PATHS.map(p => p.path),
     ];
 
     // PHASE 2: Technology-driven expansion (MANDATORY)
