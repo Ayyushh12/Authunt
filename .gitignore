@@ -13,6 +13,9 @@ dist-ssr
 *.local
 .tmp
 
+# Downloaded reference corpus (research only, not imported)
+PayloadsAllTheThings-master/
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
