@@ -73,6 +73,7 @@ git revert --no-edit 09226a7
 | Engine commit | `ad86af1` — *feat(bypass): shape-aware 403 controls, curated payloads, stable re-verification* |
 | Refinement commit | `df75aef` — *fix(bypass): distinguish volatile from unstable re-verification verdicts* |
 | UI commit | `a74f745` — *feat(ui): surface 403 re-verification, unstable rejections and new categories* |
+| Advanced log commit | `2811d19` — *feat(advanced): keep merged 403 techniques and re-verification stats in logs* |
 | Verification harness | `scripts/e2e-403-bypass.ts` (31 checks, 8 mock origins) |
 | New data file | `server/src/lib/403-payloads.ts` |
 | Reference corpus | `PayloadsAllTheThings-master/` (gitignored, data only) |
@@ -80,7 +81,7 @@ git revert --no-edit 09226a7
 To revert this change set after it has been committed:
 
 ```powershell
-git revert --no-edit ad86af1 df75aef a74f745
+git revert --no-edit ad86af1 df75aef a74f745 2811d19
 ```
 
 What this change set fixes and adds:
