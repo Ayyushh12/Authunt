@@ -11,6 +11,7 @@ interface BypassResult {
   success: boolean;
   kind?: string;
   technique: string;
+  url?: string;
   evidence: string;
   confidence: 'high' | 'medium' | 'low';
   alsoVia?: string[];
@@ -142,6 +143,19 @@ export async function run403Engine(target: Target, log: LogFn, opt: Record<strin
       } else if (result.confidence === 'low' && result.kind === 'partial') {
         log(`[INFO] Partial match (not counted): ${result.technique} → HTTP ${result.statusCode} | ${result.evidence}`);
       }
+    } else if (frame.event === 'result_update' && frame.data) {
+      // The core merges byte-identical successes into `alsoVia`; keep the
+      // wrapper's success list in sync so the log and downstream UI see every
+      // technique that reaches the same protected page.
+      const updated = frame.data as BypassResult;
+      if (updated.success) {
+        const index = successes.findIndex(existing =>
+          existing.technique === updated.technique &&
+          existing.url === updated.url &&
+          existing.statusCode === updated.statusCode);
+        if (index >= 0) successes[index] = updated;
+        else successes.push(updated);
+      }
     } else if (frame.event === 'progress' && frame.data?.phase === 'baseline_done') {
       log(`[DEBUG] ${frame.data.message}`);
     } else if (frame.event === 'complete') {
@@ -154,7 +168,7 @@ export async function run403Engine(target: Target, log: LogFn, opt: Record<strin
   if (coreError) log(`[ERROR] 403 core: ${coreError}`);
 
   if (stats) {
-    log(`[DONE] 403 engine: ${stats.successCount ?? successes.length} confirmed, ${stats.highConfidence ?? 0} high / ${stats.mediumConfidence ?? 0} medium / ${stats.lowConfidence ?? 0} low confidence; ${stats.totalTested}/${stats.planned} payloads, ${stats.requestsSent} requests, ${stats.deduped} deduped, ${stats.falsePositivesFiltered} false positives filtered.`);
+    log(`[DONE] 403 engine: ${stats.successCount ?? successes.length} confirmed, ${stats.highConfidence ?? 0} high / ${stats.mediumConfidence ?? 0} medium / ${stats.lowConfidence ?? 0} low confidence; ${stats.totalTested}/${stats.planned} payloads, ${stats.requestsSent} requests, ${stats.deduped} deduped, ${stats.falsePositivesFiltered ?? 0} false positives filtered, ${stats.reverified ?? 0} re-verified, ${stats.unstableFiltered ?? 0} unstable rejected.`);
   } else {
     log(`[DONE] 403 engine: ${successes.length} confirmed bypass(es).`);
   }
