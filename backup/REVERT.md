@@ -15,7 +15,7 @@ imported by the app at runtime.
 | Whole-site recon (crawl/tech/paths) | `2572b67` | `3b4620e` |
 | Advanced security engine (12 modules) | `1a52cfe` | `33e999e` |
 | AI accuracy layer (provider + triage) | `f620dc5` | `74325c5` → `e85add8` |
-| 403 precision (shape-aware controls) | `6af72c3` | `ad86af1` → `a74f745` |
+| 403 precision (shape-aware controls) | `6af72c3` | `ad86af1` → `df75aef` |
 
 ## Baseline (403 bypasser & login intruder)
 
@@ -71,6 +71,7 @@ git revert --no-edit 09226a7
 | --- | --- |
 | Baseline commit | `6af72c3` — *chore: ignore downloaded reference corpus* |
 | Engine commit | `ad86af1` — *feat(bypass): shape-aware 403 controls, curated payloads, stable re-verification* |
+| Refinement commit | `df75aef` — *fix(bypass): distinguish volatile from unstable re-verification verdicts* |
 | UI commit | `a74f745` — *feat(ui): surface 403 re-verification, unstable rejections and new categories* |
 | Verification harness | `scripts/e2e-403-bypass.ts` (31 checks, 8 mock origins) |
 | New data file | `server/src/lib/403-payloads.ts` |
@@ -79,7 +80,7 @@ git revert --no-edit 09226a7
 To revert this change set after it has been committed:
 
 ```powershell
-git revert --no-edit ad86af1 a74f745
+git revert --no-edit ad86af1 df75aef a74f745
 ```
 
 What this change set fixes and adds:
