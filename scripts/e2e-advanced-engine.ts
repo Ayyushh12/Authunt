@@ -63,9 +63,12 @@ const JWT_SECRET = 'harness-secret';
 const JWT_HEADER = b64(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
 const JWT_PAYLOAD = b64(JSON.stringify({ sub: 'admin', role: 'admin', exp: Math.floor(Date.now() / 1000) + 3600 }));
 const VALID_JWT = `${JWT_HEADER}.${JWT_PAYLOAD}.${createHmac('sha256', JWT_SECRET).update(`${JWT_HEADER}.${JWT_PAYLOAD}`).digest('base64url')}`;
+const WEAK_JWT = `${JWT_HEADER}.${JWT_PAYLOAD}.${createHmac('sha256', 'secret').update(`${JWT_HEADER}.${JWT_PAYLOAD}`).digest('base64url')}`;
 
 interface MockState {
   poisonedHost: string;
+  poisonedPrefix: string;
+  poisonedPrefixUrl: string;
   counts: Map<string, number>;
 }
 
@@ -109,6 +112,14 @@ function makeServer(state: MockState): http.Server {
       return send(res, 200, 'ref: refs/heads/main\n', { 'Content-Type': 'text/plain' });
     }
 
+    if (path === '/.azure/credentials') {
+      return send(res, 200, JSON.stringify({
+        clientId: '11111111-2222-3333-4444-555555555555',
+        clientSecret: 'azure-client-secret-value',
+        tenantId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+      }), { 'Content-Type': 'application/json' });
+    }
+
     if (path === '/wp-json/wp/v2/users') {
       return send(res, 200, JSON.stringify([{ id: 1, name: 'admin', slug: 'admin' }]), { 'Content-Type': 'application/json' });
     }
@@ -126,6 +137,45 @@ function makeServer(state: MockState): http.Server {
       } catch { /* malformed */ }
       if (token === VALID_JWT || (parts[2] === '' && (alg === 'none' || alg === 'HS256'))) {
         return send(res, 200, JSON.stringify({ user: 'admin', role: 'admin' }), { 'Content-Type': 'application/json' });
+      }
+      return send(res, 401, JSON.stringify({ error: 'invalid token' }), { 'Content-Type': 'application/json' });
+    }
+
+    if (path === '/api/weak') {
+      const auth = String(req.headers.authorization || '');
+      if (!auth.startsWith('Bearer ')) {
+        return send(res, 401, JSON.stringify({ error: 'unauthorized' }), { 'Content-Type': 'application/json' });
+      }
+      const parts = auth.slice(7).split('.');
+      if (parts.length === 3) {
+        const expected = createHmac('sha256', 'secret').update(`${parts[0]}.${parts[1]}`).digest('base64url');
+        if (parts[2] === expected) {
+          return send(res, 200, JSON.stringify({ user: 'admin', role: 'admin' }), { 'Content-Type': 'application/json' });
+        }
+      }
+      return send(res, 401, JSON.stringify({ error: 'invalid signature' }), { 'Content-Type': 'application/json' });
+    }
+
+    if (path === '/api/kid') {
+      const auth = String(req.headers.authorization || '');
+      if (!auth.startsWith('Bearer ')) {
+        return send(res, 401, JSON.stringify({ error: 'unauthorized' }), { 'Content-Type': 'application/json' });
+      }
+      const token = auth.slice(7);
+      if (token === VALID_JWT) {
+        return send(res, 200, JSON.stringify({ user: 'admin', role: 'admin' }), { 'Content-Type': 'application/json' });
+      }
+      const parts = token.split('.');
+      if (parts.length === 3) {
+        try {
+          const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+          if (String(header.kid || '').endsWith('/dev/null')) {
+            const expected = createHmac('sha256', '').update(`${parts[0]}.${parts[1]}`).digest('base64url');
+            if (parts[2] === expected) {
+              return send(res, 200, JSON.stringify({ user: 'admin', role: 'admin' }), { 'Content-Type': 'application/json' });
+            }
+          }
+        } catch { /* malformed */ }
       }
       return send(res, 401, JSON.stringify({ error: 'invalid token' }), { 'Content-Type': 'application/json' });
     }
@@ -150,6 +200,20 @@ function makeServer(state: MockState): http.Server {
       return send(res, 404, 'Not found', { 'Cache-Control': 'no-store' });
     }
 
+    if (path === '/cache-prefix') {
+      const prefix = String(req.headers['x-forwarded-prefix'] || '');
+      if (prefix) {
+        state.poisonedPrefix = prefix;
+        state.poisonedPrefixUrl = rawUrl;
+      }
+      const active = state.poisonedPrefix && state.poisonedPrefixUrl === rawUrl;
+      const html = `<!doctype html><html><head><title>Prefix target</title></head><body><h1>Content</h1>${active ? `<a href="${state.poisonedPrefix}/">home</a>` : ''}</body></html>`;
+      return send(res, 200, html, {
+        'Cache-Control': 'public, max-age=60',
+        'X-Cache': active ? 'HIT' : 'MISS',
+      });
+    }
+
     if (path === '/csrf-ok') {
       if (method === 'GET') {
         return send(res, 200, `<html><body><form method="POST" action="/csrf-ok">
@@ -171,6 +235,17 @@ function makeServer(state: MockState): http.Server {
 <button type="submit">Subscribe</button></form></body></html>`);
       }
       return send(res, 200, '<html><body><h1>Thank you, your request was submitted.</h1></body></html>');
+    }
+
+    if (path === '/csrf-null') {
+      if (method === 'GET') {
+        return send(res, 200, `<html><body><form method="POST" action="/csrf-null">
+<input type="hidden" name="csrf_token" value="good-token">
+<input type="email" name="email" value="user@example.com">
+<button type="submit">Save</button></form></body></html>`);
+      }
+      // Broken validator: any value (including no token) is accepted.
+      return send(res, 200, '<html><body><h1>Profile saved successfully</h1></body></html>');
     }
 
     if (path === '/captcha-ok' || path === '/captcha-bad') {
@@ -207,9 +282,13 @@ function makeServer(state: MockState): http.Server {
       });
     }
 
-    if (path === '/rl-strict' || path === '/rl-bypass') {
+    if (path === '/rl-strict' || path === '/rl-bypass' || path === '/rl-bypass2') {
       const forwarded = String(req.headers['x-forwarded-for'] || '');
+      const realIp = String(req.headers['x-real-ip'] || '');
       if (path === '/rl-bypass' && forwarded) {
+        return send(res, 200, HOMEPAGE);
+      }
+      if (path === '/rl-bypass2' && realIp) {
         return send(res, 200, HOMEPAGE);
       }
       const count = (state.counts.get(path) || 0) + 1;
@@ -218,6 +297,29 @@ function makeServer(state: MockState): http.Server {
         return send(res, 429, '<html><body>Too many requests. Slow down.</body></html>');
       }
       return send(res, 200, HOMEPAGE);
+    }
+
+    if (path === '/param-target') {
+      const debug = url.searchParams.get('debug');
+      if (debug) {
+        return send(res, 200, `<!doctype html><html><head><title>Debug target</title></head><body>
+<pre>DEBUG = True
+Traceback (most recent call last):
+  File "/app/server.py", line 12, in handler
+    raise RuntimeError("probe")</pre></body></html>`);
+      }
+      return send(res, 200, `<!doctype html><html><head><title>Parameter target</title></head><body>
+<h1>Account settings</h1><p>Normal page with no debug output.</p></body></html>`);
+    }
+
+    if (path === '/param-control') {
+      const keys = [...url.searchParams.keys()];
+      const key = keys[0] || 'none';
+      return send(res, 200, `<!doctype html><html><head><title>Echo target</title></head><body>
+<p>Query key: ${key}</p>
+<p>This page intentionally echoes every query key so a naive scanner mistakes
+it for hidden-parameter discovery. The fixed paragraph is long enough that the
+response similarity stays high no matter which key is supplied.</p></body></html>`);
     }
 
     if (path === '/waf-bypass') {
@@ -329,12 +431,22 @@ async function main() {
       check('fuzzer does not report a static JavaScript asset as a finding', !has(lines, /\[SUCCESS\].*\/assets\/app\.js/), lines.filter(l => /app\.js/.test(l)).join(' | '));
     }
 
+    console.log('\n[fuzzer] hidden parameters need a differential against a random control');
+    {
+      const lines = await runModule(handler, 'fuzzer', `${origin}/param-target`, { depth: '2', ext: 'none', threads: '10' });
+      check('debug parameter with debug output is reported', has(lines, /\[MEDIUM\] Hidden parameter "debug" triggered debug\/stack-trace output/), lines.filter(l => /Hidden parameter/.test(l)).join(' | '));
+
+      const control = await runModule(handler, 'fuzzer', `${origin}/param-control`, { depth: '2', ext: 'none', threads: '10' });
+      check('a page that echoes every query key is not reported', !has(control, /Hidden parameter/), control.filter(l => /Hidden parameter/.test(l)).join(' | '));
+    }
+
     // ── Sensitive files ────────────────────────────────────────────────────
     console.log('\n[nessus] only content-validated files count');
     {
       const lines = await runModule(handler, 'nessus', `${origin}/`, { scope: 'all' });
       check('sensitive scan finds /.env', has(lines, /\[SUCCESS\] \[CRITICAL\] \/\.env exposed/), lines.filter(l => l.includes('/.env')).join(' | '));
       check('sensitive scan finds /.git/HEAD', has(lines, /\[SUCCESS\] \[CRITICAL\] \/\.git\/HEAD exposed/), lines.filter(l => l.includes('.git/HEAD')).join(' | '));
+      check('sensitive scan finds curated /.azure/credentials', has(lines, /\[SUCCESS\] \[CRITICAL\] \/\.azure\/credentials exposed/), lines.filter(l => l.includes('.azure')).join(' | '));
       const falsePositives = lines.filter(line => /\[SUCCESS\] \[[A-Z]+\] \/(config|backup|debug|admin)\.(php|bak|old) exposed/.test(line));
       check('sensitive scan does not flag the soft-404 shell', falsePositives.length === 0, falsePositives.join(' | '));
     }
@@ -347,6 +459,9 @@ async function main() {
 
       const reflected = await runModule(handler, 'timestamp', `${origin}/cache-reflect`, { tactic: 'unkeyed' });
       check('reflection without a replay is not cache poisoning', !has(reflected, /\[CRITICAL\] Web cache poisoning confirmed/), reflected.filter(l => /cache poisoning|not stored/.test(l)).join(' | '));
+
+      const prefix = await runModule(handler, 'timestamp', `${origin}/cache-prefix`, { tactic: 'unkeyed' });
+      check('X-Forwarded-Prefix poisoning is confirmed on replay', has(prefix, /Web cache poisoning confirmed via X-Forwarded-Prefix/), prefix.filter(l => /cache poisoning|X-Forwarded-Prefix/.test(l)).join(' | '));
     }
 
     // ── JWT ────────────────────────────────────────────────────────────────
@@ -356,6 +471,12 @@ async function main() {
       check('valid token reaches protected content', has(lines, /Authorization boundary confirmed/), lines.filter(l => /Authorization boundary/.test(l)).join(' | '));
       check('alg:none bypass confirmed', has(lines, /\[CRITICAL\] The server accepted an unsigned alg:none token/), lines.filter(l => /alg:none/.test(l)).join(' | '));
       check('empty signature bypass confirmed', has(lines, /\[CRITICAL\] The server accepted a token with an empty signature/), lines.filter(l => /empty signature/.test(l)).join(' | '));
+
+      const weak = await runModule(handler, 'jwt', `${origin}/api/weak`, { token: WEAK_JWT, attack: 'none' });
+      check('weak HS256 secret is recovered offline', has(weak, /\[CRITICAL\] JWT signing secret recovered offline/), weak.filter(l => /signing secret|weak-secret/.test(l)).join(' | '));
+
+      const kid = await runModule(handler, 'jwt', `${origin}/api/kid`, { token: VALID_JWT, attack: 'none' });
+      check('kid path-traversal injection is confirmed', has(kid, /kid injection confirmed: path traversal to \/dev\/null/), kid.filter(l => /kid injection/.test(l)).join(' | '));
 
       const publicPage = await runModule(handler, 'jwt', `${origin}/`, { token: VALID_JWT, attack: 'none' });
       check('public page is not called an auth bypass', !has(publicPage, /\[CRITICAL\]/), publicPage.filter(l => /CRITICAL|protected content/.test(l)).join(' | '));
@@ -379,6 +500,10 @@ async function main() {
 
       const vulnerable = await runModule(handler, 'csrf', `${origin}/csrf-bad`);
       check('unsigned form returning success is reported', has(vulnerable, /\[HIGH\] Form .* accepted an unsigned POST/), vulnerable.filter(l => /unsigned POST/.test(l)).join(' | '));
+      check('foreign Origin/Referer is checked on an unsigned success', has(vulnerable, /accepted the unsigned POST with a foreign Origin\/Referer/), vulnerable.filter(l => /foreign Origin/.test(l)).join(' | '));
+
+      const nullToken = await runModule(handler, 'csrf', `${origin}/csrf-null`);
+      check('blank/omitted/duplicate token bypass is reported', has(nullToken, /\[HIGH\] CSRF token bypass confirmed .*(?:empty token|token omitted entirely|duplicate token)/), nullToken.filter(l => /CSRF token bypass/.test(l)).join(' | '));
     }
 
     // ── CAPTCHA ────────────────────────────────────────────────────────────
@@ -399,6 +524,9 @@ async function main() {
 
       const weak = await runModule(handler, 'rate-limit', `${origin}/rl-bypass`, { burst: 12 });
       check('forwarding-header bypass is reported', has(weak, /\[HIGH\] Rate-limit bypass confirmed via X-Forwarded-For/), weak.filter(l => /bypass confirmed/.test(l)).join(' | '));
+
+      const realIp = await runModule(handler, 'rate-limit', `${origin}/rl-bypass2`, { burst: 12 });
+      check('corpus header X-Real-IP bypass is reported', has(realIp, /\[HIGH\] Rate-limit bypass confirmed via X-Real-IP/), realIp.filter(l => /bypass confirmed/.test(l)).join(' | '));
     }
 
     // ── WAF ────────────────────────────────────────────────────────────────
