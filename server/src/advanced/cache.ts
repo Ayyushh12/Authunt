@@ -1,4 +1,9 @@
 import {
+  CACHE_DECEPTION_SUFFIXES,
+  CACHE_PATH_VARIANTS,
+  CACHE_UNKEYED_HEADERS,
+} from '../lib/payload-corpus.js';
+import {
   type LogFn,
   type Target,
   type HttpResponse,
@@ -6,7 +11,6 @@ import {
   calibrate,
   isSoft404,
   similarity,
-  describeResponse,
   appendQuery,
 } from './shared.js';
 
@@ -42,6 +46,7 @@ export async function runTimestampInjector(target: Target, log: LogFn, opt: Reco
     return;
   }
 
+  const deadline = Date.now() + 45_000;
   const nonce = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
   const cacheHeader = baseline.headers['x-cache'] || baseline.headers['cf-cache-status'] || baseline.headers['x-vercel-cache'] || baseline.headers['age'] || 'none';
   log(`[DEBUG] Baseline cache posture: ${cacheHeader} | cache-control: ${baseline.headers['cache-control'] || 'none'}`);
@@ -52,52 +57,57 @@ export async function runTimestampInjector(target: Target, log: LogFn, opt: Reco
 
   // ── Web cache poisoning: reflection is not enough; re-request the same key. ──
   if (tactic !== 'delimiter' && tactic !== 'smuggle') {
-    log(`[ACTIVE] Phase 1: unkeyed-header cache poisoning (reflection + same-key replay)`);
+    log(`[ACTIVE] Phase 1: ${CACHE_UNKEYED_HEADERS.length} unkeyed-header probes (reflection + same-key replay)`);
     const canaryHost = `authunt-${nonce}.example.com`;
-    const poisonUrl = appendQuery(target.url.toString(), 'authunt_cache', nonce);
-    const poisonHeaders = {
-      'X-Forwarded-Host': canaryHost,
-      'X-Host': canaryHost,
-      'X-Forwarded-Scheme': 'http',
-    };
-    const poison = await request(poisonUrl, { timeoutMs: 6000, headers: poisonHeaders });
-    if (poison) {
-      const bodyReflects = poison.body.includes(canaryHost);
-      const locationReflects = poison.location.includes(canaryHost);
-      if (bodyReflects || locationReflects) {
-        const verify = await request(poisonUrl, { timeoutMs: 6000 });
-        const stored = !!verify && (verify.body.includes(canaryHost) || verify.location.includes(canaryHost));
+    const canaryPath = `/authunt-${nonce}`;
+    let reflectedAny = false;
+
+    for (const probe of CACHE_UNKEYED_HEADERS) {
+      if (Date.now() >= deadline) break;
+      const value = probe.value
+        .replace('{host}', canaryHost)
+        .replace('{url}', canaryPath);
+      const canary = probe.kind === 'host' ? canaryHost : probe.kind === 'url' ? canaryPath : '';
+      const probeUrl = appendQuery(target.url.toString(), 'authunt_cache', `${nonce}-${probe.name.toLowerCase()}`);
+      const poison = await request(probeUrl, { timeoutMs: 6000, headers: { [probe.name]: value } });
+      if (!poison) continue;
+
+      if (probe.kind === 'scheme') {
+        if (target.url.protocol === 'https:' && poison.location.startsWith('http://') && !baseline.location.startsWith('http://')) {
+          confirmed++;
+          log(`[MEDIUM] ${probe.name} caused an HTTPS→HTTP redirect (${poison.location}).`);
+        }
+      } else if (canary && (poison.body.includes(canary) || poison.location.includes(canary))) {
+        reflectedAny = true;
+        const verify = await request(probeUrl, { timeoutMs: 6000 });
+        const stored = !!verify && (verify.body.includes(canary) || verify.location.includes(canary));
         // A shared cache must actually show a hit (or an Age header) on the
         // replay. A cacheable directive alone only means the response *could*
         // be cached, so it is not proof.
         const cached = !!verify && cacheState(verify) === 'hit';
         if (stored && cached) {
           confirmed++;
-          log(`[CRITICAL] Web cache poisoning confirmed: the canary host persisted on a second request with the same cache key (${cacheState(verify)}).`);
+          log(`[CRITICAL] Web cache poisoning confirmed via ${probe.name}: the canary persisted on a second request with the same cache key (${cacheState(verify)}).`);
         } else if (stored) {
-          log(`[WARN] The unkeyed header persisted on replay, but the response shows no shared-cache evidence. This may be server-side state rather than cache poisoning; not counted.`);
-        } else if (locationReflects) {
+          log(`[WARN] ${probe.name} persisted on replay, but the response shows no shared-cache evidence. This may be server-side state rather than cache poisoning; not counted.`);
+        } else if (poison.location.includes(canary)) {
           confirmed++;
-          log(`[HIGH] Header-based open redirect: ${poison.location} (the value was not cached, so this is an open redirect rather than cache poisoning).`);
+          log(`[HIGH] Header-based open redirect via ${probe.name}: ${poison.location} (the value was not cached, so this is an open redirect rather than cache poisoning).`);
         } else {
-          log(`[WARN] Unkeyed header is reflected but was not stored on replay. Potential cache poisoning if the cache rule changes; not counted as confirmed.`);
+          log(`[WARN] ${probe.name} is reflected but was not stored on replay. Potential cache poisoning if the cache rule changes; not counted as confirmed.`);
         }
-      } else {
-        log(`[INFO] No unkeyed host-header reflection observed.`);
-      }
-
-      if (target.url.protocol === 'https:' && poison.location.startsWith('http://') && !baseline.location.startsWith('http://')) {
-        confirmed++;
-        log(`[MEDIUM] X-Forwarded-Scheme caused an HTTPS→HTTP redirect (${poison.location}).`);
       }
     }
+
+    if (!reflectedAny) log(`[INFO] No unkeyed host/URL-header reflection was observed across the corpus.`);
   }
 
   // ── Cache deception: a dynamic page served under a static extension. ──
   {
     log(`[ACTIVE] Phase 2: static-extension cache deception`);
-    const suffixes = ['.css', '.js', '.ico'];
+    const suffixes = CACHE_DECEPTION_SUFFIXES.slice(0, 12);
     for (const suffix of suffixes) {
+      if (Date.now() >= deadline) break;
       const decoyPath = staticPath(target.path, suffix, nonce);
       const decoyUrl = appendQuery(`${target.origin}${decoyPath}`, 'authunt_cb', nonce);
       const first = await request(decoyUrl, { timeoutMs: 6000 });
@@ -126,16 +136,18 @@ export async function runTimestampInjector(target: Target, log: LogFn, opt: Reco
 
   // ── Cache-key confusion / delimiter discrepancy. ──
   if (tactic === 'delimiter' || tactic === 'unkeyed') {
-    log(`[ACTIVE] Phase 3: delimiter and cache-key confusion`);
-    const variants = [`${target.path.replace(/\/$/, '')};authunt.css`, `${target.path.replace(/\/$/, '')}%00authunt.css`];
-    for (const variant of variants) {
-      const url = appendQuery(`${target.origin}${variant}`, 'authunt_cb', nonce);
+    log(`[ACTIVE] Phase 3: delimiter and cache-key confusion (${CACHE_PATH_VARIANTS.length} path shapes)`);
+    const base = target.path.replace(/\/$/, '');
+    for (const variant of CACHE_PATH_VARIANTS) {
+      if (Date.now() >= deadline) break;
+      const variantPath = variant.path.replace('{base}', base).replace('{nonce}', nonce);
+      const url = appendQuery(`${target.origin}${variantPath}`, 'authunt_cb', nonce);
       const first = await request(url, { timeoutMs: 6000 });
       const second = await request(url, { timeoutMs: 6000 });
       if (!first || !second) continue;
       if (cacheState(second) === 'hit' && similarity(first, baseline) >= 0.82) {
         confirmed++;
-        log(`[HIGH] Cache-key confusion confirmed: ${variant} was cached while returning the dynamic page.`);
+        log(`[HIGH] Cache-key confusion confirmed (${variant.name}): ${variantPath} was cached while returning the dynamic page.`);
         break;
       }
     }

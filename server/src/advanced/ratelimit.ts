@@ -1,3 +1,4 @@
+import { RATE_LIMIT_HEADERS } from '../lib/payload-corpus.js';
 import {
   type LogFn,
   type Target,
@@ -58,16 +59,8 @@ export async function runRateLimit(target: Target, log: LogFn, opt: Record<strin
   const firstLimited = limited.reduce((min, item) => Math.min(min, item.index), Number.MAX_SAFE_INTEGER);
   log(`[MEDIUM] Rate limiting enforced after roughly ${firstLimited + 1} requests (HTTP ${limited[0].res.status}).`);
 
-  log(`[ACTIVE] Phase 2: testing header and method evasion (each test is paired with a control request)`);
-  const headers: Array<Record<string, string>> = [
-    { 'X-Forwarded-For': '127.0.0.1' },
-    { 'X-Real-IP': '127.0.0.1' },
-    { 'X-Client-IP': '127.0.0.1' },
-    { 'True-Client-IP': '127.0.0.1' },
-    { 'X-Originating-IP': '127.0.0.1' },
-    { Forwarded: 'for=127.0.0.1;proto=https' },
-    { 'X-Forwarded-For': '127.0.0.1, 10.0.0.1' },
-  ];
+  log(`[ACTIVE] Phase 2: testing ${RATE_LIMIT_HEADERS.length} client-IP/routing headers and safe method variants (each paired with a control request)`);
+  const headers: Array<Record<string, string>> = RATE_LIMIT_HEADERS.map(probe => ({ [probe.name]: probe.value }));
 
   const probeUrl = (suffix: string) => appendQuery(target.url.toString(), 'authunt_rl_bypass', `${nonce}-${suffix}`);
 
@@ -100,15 +93,24 @@ export async function runRateLimit(target: Target, log: LogFn, opt: Record<strin
   if (!limitExpired) {
     await sleep(350);
     if (await stillLimited()) {
-      const postRes = await request(probeUrl('post'), {
-        method: 'POST',
-        timeoutMs: 5000,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ authunt_probe: true }),
-      });
-      if (postRes && postRes.status >= 200 && postRes.status < 300 && !isRateLimitPage(postRes) && similarity(postRes, baseline) >= 0.72) {
-        bypassed++;
-        log(`[HIGH] Rate-limit bypass confirmed by switching to POST: a control GET was still limited, but the POST returned the normal page (HTTP ${postRes.status}).`);
+      for (const method of ['POST', 'HEAD', 'OPTIONS']) {
+        const methodRes = await request(probeUrl(method.toLowerCase()), {
+          method,
+          timeoutMs: 5000,
+          ...(method === 'POST'
+            ? {
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ authunt_probe: true }),
+              }
+            : {}),
+        });
+        if (!methodRes || methodRes.status < 200 || methodRes.status >= 300 || isRateLimitPage(methodRes)) continue;
+        // HEAD has no body; POST/OPTIONS should still look like the normal page.
+        const looksNormal = method === 'HEAD' || similarity(methodRes, baseline) >= 0.72;
+        if (looksNormal) {
+          bypassed++;
+          log(`[HIGH] Rate-limit bypass confirmed by switching to ${method}: a control GET was still limited, but the ${method} request returned the normal response (HTTP ${methodRes.status}).`);
+        }
       }
     }
   }

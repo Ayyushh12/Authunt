@@ -1,4 +1,8 @@
 import {
+  CSRF_FOREIGN_ORIGINS,
+  CSRF_TOKEN_PLACEHOLDERS,
+} from '../lib/payload-corpus.js';
+import {
   type LogFn,
   type Target,
   type HttpResponse,
@@ -87,6 +91,34 @@ function formBody(inputs: FormInput[], override?: Record<string, string>): strin
       continue;
     }
     params.append(input.name, override && input.name in override ? override[input.name] : input.value);
+  }
+  return params.toString();
+}
+
+function formBodyWithoutToken(inputs: FormInput[], tokenName: string): string {
+  const params = new URLSearchParams();
+  for (const input of inputs) {
+    if (input.name === tokenName) continue;
+    if (['submit', 'button', 'image', 'reset', 'file'].includes(input.type)) continue;
+    if (input.type === 'checkbox' || input.type === 'radio') {
+      if (input.value) params.append(input.name, input.value);
+      continue;
+    }
+    params.append(input.name, input.value);
+  }
+  return params.toString();
+}
+
+function formBodyWithDuplicateToken(inputs: FormInput[], tokenName: string, secondValue: string): string {
+  const params = new URLSearchParams();
+  for (const input of inputs) {
+    if (['submit', 'button', 'image', 'reset', 'file'].includes(input.type)) continue;
+    if (input.type === 'checkbox' || input.type === 'radio') {
+      if (input.value) params.append(input.name, input.value);
+      continue;
+    }
+    params.append(input.name, input.value);
+    if (input.name === tokenName) params.append(tokenName, secondValue);
   }
   return params.toString();
 }
@@ -195,44 +227,86 @@ export async function runCSRFTracker(target: Target, log: LogFn, opt: Record<str
 
     if (form.hasToken) {
       const validBody = formBody(form.inputs);
-      const invalidBody = formBody(form.inputs, { [form.tokenName]: 'authunt-invalid-token' });
-      const nullBody = formBody(form.inputs, { [form.tokenName]: 'null' });
-
-      const [validRes, invalidRes, nullRes] = await Promise.all([
-        request(form.action, { method: 'POST', timeoutMs: 6000, headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: validBody }),
-        request(form.action, { method: 'POST', timeoutMs: 6000, headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: invalidBody }),
-        request(form.action, { method: 'POST', timeoutMs: 6000, headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: nullBody }),
-      ]);
+      const validRes = await request(form.action, {
+        method: 'POST',
+        timeoutMs: 6000,
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: validBody,
+      });
 
       if (!isAccepted(validRes)) {
         log(`[INFO] ${label}: the valid-token request was not accepted (HTTP ${validRes?.status ?? 'n/a'}); an authenticated session is probably required, so enforcement cannot be proven.`);
         continue;
       }
 
-      if (isAccepted(invalidRes) && sameOutcome(validRes, invalidRes)) {
-        issues++;
-        log(`[HIGH] CSRF token is not enforced on ${form.action}: a random token produced the same accepted response as the real token (HTTP ${validRes?.status}).`);
-      } else {
-        log(`[INFO] ${label}: random token was rejected or produced a different response. Token enforcement looks present.`);
+      // Each variant models a real CSRF bypass: the token is randomised,
+      // blanked, omitted, duplicated (parameter pollution) or replaced with a
+      // value that naive validators treat as "no token". A variant only counts
+      // when it produces the same accepted outcome as the real token.
+      const variants: Array<{ name: string; body: string }> = [];
+      for (const placeholder of CSRF_TOKEN_PLACEHOLDERS) {
+        variants.push({
+          name: placeholder === '' ? 'empty token' : `token=${JSON.stringify(placeholder)}`,
+          body: formBody(form.inputs, { [form.tokenName]: placeholder }),
+        });
       }
+      variants.push({ name: 'token omitted entirely', body: formBodyWithoutToken(form.inputs, form.tokenName) });
+      variants.push({ name: 'duplicate token (valid + invalid)', body: formBodyWithDuplicateToken(form.inputs, form.tokenName, 'authunt-invalid-token') });
 
-      if (isAccepted(nullRes) && sameOutcome(validRes, nullRes)) {
-        issues++;
-        log(`[HIGH] CSRF token accepts the literal string "null" on ${form.action} and returns the same accepted response.`);
+      const results = await Promise.all(variants.map(variant => request(form.action, {
+        method: 'POST',
+        timeoutMs: 6000,
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: variant.body,
+      })));
+
+      let bypasses = 0;
+      for (let i = 0; i < variants.length; i++) {
+        const res = results[i];
+        if (isAccepted(res) && !isSoft404(res, cal) && sameOutcome(validRes, res)) {
+          bypasses++;
+          issues++;
+          log(`[HIGH] CSRF token bypass confirmed on ${form.action}: ${variants[i].name} produced the same accepted response as the real token (HTTP ${res?.status}).`);
+        }
+      }
+      if (bypasses === 0) {
+        log(`[INFO] ${label}: every randomised, blank, omitted and duplicated token was rejected or changed the response. Token enforcement looks present.`);
       }
     } else {
       log(`[WARN] ${label}: state-changing form has no anti-CSRF token. This is a potential issue; it is not counted as confirmed without a differential test.`);
       if (!form.hasCaptcha) {
         const probe = formBody(form.inputs);
-        const res = await request(form.action, {
+        const sameOrigin = await request(form.action, {
           method: 'POST',
           timeoutMs: 6000,
           headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
           body: probe,
         });
-        if (isAccepted(res) && !isSoft404(res, cal) && /success|thank|submitted|saved|created|accepted|complete/i.test(res.text || '')) {
+        const successMarker = /success|thank|submitted|saved|created|accepted|complete/i;
+        if (isAccepted(sameOrigin) && !isSoft404(sameOrigin, cal) && successMarker.test(sameOrigin.text || '')) {
           issues++;
-          log(`[HIGH] Form ${form.action} accepted an unsigned POST and returned a success message (HTTP ${res.status}). Manual confirmation of the state change is still required.`);
+          log(`[HIGH] Form ${form.action} accepted an unsigned POST and returned a success message (HTTP ${sameOrigin.status}). Manual confirmation of the state change is still required.`);
+
+          // Source validation is a separate control. If a foreign Origin and
+          // Referer still produce the same success, the browser-side CSRF
+          // defence is absent as well.
+          for (const origin of CSRF_FOREIGN_ORIGINS) {
+            const foreign = await request(form.action, {
+              method: 'POST',
+              timeoutMs: 6000,
+              headers: {
+                'Content-Type': 'application/x-www-form-urlencoded',
+                Origin: origin,
+                Referer: origin === 'null' ? 'null' : `${origin}/csrf-poc`,
+              },
+              body: probe,
+            });
+            if (isAccepted(foreign) && !isSoft404(foreign, cal) && successMarker.test(foreign.text || '') && sameOutcome(sameOrigin, foreign)) {
+              issues++;
+              log(`[HIGH] Form ${form.action} also accepted the unsigned POST with a foreign Origin/Referer (${origin}). Cross-site submission is not blocked by source validation.`);
+              break;
+            }
+          }
         }
       }
     }
