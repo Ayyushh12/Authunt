@@ -1,4 +1,5 @@
-import { callAI } from '../ai-provider.js';
+import { callAI, parseAIJson } from '../ai-provider.js';
+import { sanitizePathCandidate } from '../lib/ai-sanitize.js';
 import {
   type LogFn,
   type Target,
@@ -148,20 +149,26 @@ export async function runFuzzer(target: Target, log: LogFn, opt: Record<string, 
     const aiPrompt = String(opt.aiPrompt || `Hidden admin panels, backups and API endpoints for ${target.host}.`);
     const ai = await callAI({
       purpose: 'advanced-fuzzer-wordlist',
+      json: true,
       overallMs: 7000,
       maxTokens: 700,
       messages: [{
         role: 'system',
-        content: `You are an offensive-security assistant. For the target "${target.host}" and the operator context "${aiPrompt}", return exactly 25 likely hidden paths, one per line, without a leading slash. Prefer context-specific names. Do not include explanations.`,
+        content: `You are an offensive-security assistant. For the target "${target.host}" and the operator context "${aiPrompt}", return exactly JSON {"paths":["...","..."]} with up to 25 likely hidden paths. Paths must be relative (no scheme, no leading slash) and context-specific. No explanations.`,
       }],
     });
     if (ai.success && ai.content) {
+      const parsed = parseAIJson<{ paths?: unknown }>(ai.content);
+      const candidates = Array.isArray(parsed?.paths)
+        ? parsed.paths
+        : ai.content.split(/\r?\n/);
       let added = 0;
-      for (const line of ai.content.split(/\r?\n/)) {
-        const candidate = line.trim().replace(/^[-*•\d.)\s]+/, '').replace(/^\/+/, '');
-        if (!candidate || candidate.length > 100) continue;
-        if (/[\s<>"'\\]/.test(candidate) || candidate.includes('..') || /^https?:/i.test(candidate)) continue;
-        bases.add(candidate);
+      for (const candidate of candidates) {
+        const clean = sanitizePathCandidate(candidate, 110);
+        if (!clean) continue;
+        const base = clean.replace(/^\/+/, '');
+        if (!base) continue;
+        bases.add(base);
         added++;
         if (added >= 25) break;
       }

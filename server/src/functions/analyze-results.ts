@@ -1,5 +1,6 @@
 
 import { callAI, extractJSON } from '../ai-provider.js';
+import { stripUngroundedReferences } from '../lib/ai-sanitize.js';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -77,6 +78,86 @@ function sanitizeAnalysis(raw: any, ctx: {
     (a, b) => (b.confidenceScore || 0) - (a.confidenceScore || 0)
   );
 
+  // ── Per-path explanations, strictly limited to validated findings ──
+  const evidenceGrounding = [
+    ...ctx.validatedPaths.map((r: any) => `${r.path || ''} ${r.url || ''} ${r.title || ''} ${r.finalClassification || ''}`),
+    ...ctx.sensitiveFiles.map((f: any) => `${f.path || ''} ${f.validationReason || ''}`),
+  ].join('\n');
+
+  const insightFor = (result: any) => {
+    const classification = String(result.finalClassification || '');
+    if (classification === 'VERIFIED_ADMIN') {
+      return {
+        whyItMatters: 'This endpoint returned admin-style content without a login challenge. Verify that authorization is enforced server-side, not only hidden in the UI.',
+        verify: [
+          'Open the URL from a clean, unauthenticated session and compare it with the baseline response.',
+          'Confirm the response contains real administrative functionality or data, not a soft-404.',
+        ],
+      };
+    }
+    if (classification === 'PROTECTED_RESOURCE') {
+      return {
+        whyItMatters: 'The path exists but is protected. It maps the attack surface and may be useful for credential or bypass testing, but it is not a confirmed exposure.',
+        verify: [
+          'Compare the 401/403 body with the calibrated forbidden baseline.',
+          'Only test bypasses with explicit authorization; a block is not a finding by itself.',
+        ],
+      };
+    }
+    if (classification === 'POSSIBLE_ENDPOINT') {
+      return {
+        whyItMatters: 'The response differs from the calibrated baseline, which makes this a probable endpoint. Confirm its purpose and intended authentication before reporting it.',
+        verify: [
+          'Fetch the URL in a clean session and confirm the content is unique to that path.',
+          'Check whether the endpoint exposes data or actions unavailable to the public site.',
+        ],
+      };
+    }
+    return {
+      whyItMatters: 'Review the evidence before assigning impact; the classification does not confirm an exposure on its own.',
+      verify: ['Reproduce with a clean session and compare against the calibrated baseline.'],
+    };
+  };
+
+  const pathInsights: Array<{ path: string; whyItMatters: string; verify: string[] }> = [];
+  const seenInsightPaths = new Set<string>();
+  const addInsight = (result: any, whyItMatters: string, verify: string[]) => {
+    const path = typeof result?.path === 'string' ? result.path : '';
+    if (!path || seenInsightPaths.has(path)) return;
+    const cleanWhy = stripUngroundedReferences(whyItMatters.trim().slice(0, 420), evidenceGrounding);
+    const cleanVerify = verify
+      .map(step => stripUngroundedReferences(String(step || '').trim().slice(0, 220), evidenceGrounding))
+      .filter(Boolean)
+      .slice(0, 4);
+    if (!cleanWhy || cleanVerify.length === 0) return;
+    seenInsightPaths.add(path);
+    pathInsights.push({ path, whyItMatters: cleanWhy, verify: cleanVerify });
+  };
+
+  // Model-provided insights are accepted only for a validated path. Anything
+  // else is discarded; the model cannot introduce a new finding.
+  const rawInsights = Array.isArray(raw?.pathInsights) ? raw.pathInsights : [];
+  for (const insight of rawInsights.slice(0, 12)) {
+    const requested = typeof insight?.path === 'string' ? insight.path.trim() : '';
+    if (!requested) continue;
+    const match = rankedValidated.find(result => {
+      if (typeof result.path === 'string' && (requested === result.path || requested.endsWith(result.path))) return true;
+      if (typeof result.url === 'string') {
+        try { return sameUrl(result.url, requested); } catch { return false; }
+      }
+      return false;
+    });
+    if (!match) continue;
+    const verify = asStringArray(insight?.verify, 4);
+    addInsight(match, String(insight?.whyItMatters || ''), verify);
+  }
+  // Deterministic coverage for the highest-confidence findings.
+  for (const result of rankedValidated.slice(0, 10)) {
+    if (seenInsightPaths.has(result.path)) continue;
+    const fallback = insightFor(result);
+    addInsight(result, fallback.whyItMatters, fallback.verify);
+  }
+
   // Never trust a model-invented URL. It must match a validated finding.
   let mostLikelyAdminUrl: string | null = null;
   const requestedUrl = typeof raw?.mostLikelyAdminUrl === 'string' ? raw.mostLikelyAdminUrl.trim() : '';
@@ -116,7 +197,14 @@ function sanitizeAnalysis(raw: any, ctx: {
           'Continue periodic monitoring',
         ];
 
-  const recommendations = asStringArray(raw?.securityRecommendations, 8);
+  const recommendations = Array.from(new Set(asStringArray(raw?.securityRecommendations, 8)));
+
+  // Attack-surface score is bounded by evidence, not model optimism.
+  const surfaceCeiling = hasCritical ? 100 : hasValidated ? 85 : hasHigh ? 55 : 35;
+  const attackSurfaceScore = Math.min(
+    clampInt(raw?.attackSurfaceScore, 0, 100, confidenceScore),
+    surfaceCeiling,
+  );
   const explanation = typeof raw?.technicalExplanation === 'string' && raw.technicalExplanation.trim()
     ? raw.technicalExplanation.trim().slice(0, 4000)
     : (hasValidated
@@ -137,13 +225,14 @@ function sanitizeAnalysis(raw: any, ctx: {
   return {
     riskLevel,
     confidenceScore,
-    attackSurfaceScore: clampInt(raw?.attackSurfaceScore, 0, 100, confidenceScore),
+    attackSurfaceScore,
     mostLikelyAdminUrl,
     cmsDetected: typeof raw?.cmsDetected === 'string' && raw.cmsDetected.trim()
       ? raw.cmsDetected.trim()
       : (ctx.techFingerprint?.cms || null),
     vulnerabilityChains: asStringArray(raw?.vulnerabilityChains, 6),
     zeroDay: asStringArray(raw?.zeroDay, 6),
+    pathInsights,
     securityRecommendations: recommendations.length > 0 ? recommendations : fallbackRecommendations,
     technicalExplanation: explanation,
     summary,
@@ -276,8 +365,15 @@ DEEP ANALYSIS REQUIREMENTS:
    - "mostLikelyAdminUrl" MUST be exactly one of the validated finding URLs above, or null. Never invent a URL.
    - If there are 0 validated admin endpoints, do not describe any endpoint as confirmed.
    - Distinguish "confirmed/exposed" from "exists but protected" (403/401).
+   - CVE RULE: Do not cite a CVE unless the exact affected version appears in the technology evidence above. If the version is unknown, say "version not confirmed" instead.
+   - "zeroDay" entries are misconfiguration hypotheses, not confirmed vulnerabilities. Label them as hypotheses and never invent a CVE.
 
-You MUST think step-by-step before answering. Wrap your reasoning in a <thought> XML block, analyzing the true risk level, discarding false positives (like 403s on common dirs), and determining the final score. After the </thought> block, respond with ONLY valid JSON matching this schema:
+5. PER-FINDING EXPLANATIONS:
+   - "pathInsights" must only reference a path from the validated findings list above. Any other path will be discarded.
+   - Explain why the finding matters and give 1-3 concrete verification steps an operator can run.
+   - For a protected path, say plainly that it is not a confirmed exposure.
+
+Think silently about the true risk level, discard false positives (like 403s on common dirs) and then respond with ONLY valid JSON matching this schema:
 
 {
   "riskLevel": "LOW|MEDIUM|HIGH|CRITICAL",
@@ -287,6 +383,13 @@ You MUST think step-by-step before answering. Wrap your reasoning in a <thought>
   "cmsDetected": "detected CMS or null",
   "vulnerabilityChains": ["chain1 description", "chain2 description"],
   "zeroDay": ["potential zero-day or misconfiguration finding"],
+  "pathInsights": [
+    {
+      "path": "exact validated path",
+      "whyItMatters": "conditional impact, grounded in the evidence",
+      "verify": ["concrete step 1", "concrete step 2"]
+    }
+  ],
   "securityRecommendations": ["rec1", "rec2", "rec3"],
   "technicalExplanation": "detailed technical analysis with evidence citations",
   "summary": "executive summary",
@@ -300,13 +403,16 @@ You MUST think step-by-step before answering. Wrap your reasoning in a <thought>
       maxTokens: 4096,
       temperature: 0.2,
       apiKeys,
+      json: true,
+      overallMs: 35000,
       messages: [
-        { role: 'system', content: 'You are a senior offensive security analyst. Analyze the scan data and provide an accurate risk assessment. Output a <thought> block with your reasoning, then pure valid JSON. No markdown fences around the JSON.' },
+        { role: 'system', content: 'You are a senior offensive security analyst. Analyze the scan data and return accurate, evidence-grounded JSON only. Do not include markdown fences or commentary outside the JSON object.' },
         { role: 'user', content: prompt }
       ],
     });
 
     const content = aiResult.success ? aiResult.content : '';
+    let aiUsed = false;
     if (aiResult.success) {
       console.log(`[AuthHunt] AI analysis via ${aiResult.provider}/${aiResult.model}`);
     }
@@ -317,6 +423,7 @@ You MUST think step-by-step before answering. Wrap your reasoning in a <thought>
       const extractedJson = extractJSON(content);
       if (!extractedJson) throw new Error('Could not extract JSON');
       analysis = JSON.parse(extractedJson);
+      aiUsed = true;
     } catch (parseError) {
       console.warn('[AuthHunt] AI invalid/empty JSON, using static analysis fallback');
       // Fallback based on actual data
@@ -399,7 +506,18 @@ You MUST think step-by-step before answering. Wrap your reasoning in a <thought>
     });
 
     return new Response(
-      JSON.stringify(sanitized),
+      JSON.stringify({
+        ...sanitized,
+        ai: {
+          assisted: aiUsed,
+          provider: aiResult.provider,
+          model: aiResult.model,
+          latencyMs: aiResult.latencyMs,
+          cached: !!aiResult.cached,
+          degraded: !aiUsed,
+          reason: aiUsed ? undefined : (aiResult.error || 'AI output could not be validated'),
+        },
+      }),
       { headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
     );
 

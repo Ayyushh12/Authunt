@@ -1,5 +1,6 @@
 
 import { callAI, extractJSON } from '../ai-provider.js';
+import { sanitizePathCandidate } from '../lib/ai-sanitize.js';
 import {
   ADMIN_PATHS,
   EXTRA_SENSITIVE_PATHS,
@@ -657,12 +658,14 @@ Respond ONLY with valid JSON:
     const aiResult = await callAI({
       purpose: 'Wordlist Generation',
       maxTokens: 4096,
-      temperature: 0.7,
+      temperature: 0.5,
       apiKeys,
+      json: true,
+      overallMs: 30000,
       messages: [
         {
           role: 'system',
-          content: 'You are an elite cybersecurity reconnaissance tool. Respond with ONLY valid JSON. No markdown fences, no explanation, no thinking. Just raw JSON object.'
+          content: 'You are an elite cybersecurity reconnaissance tool. Return only valid JSON: no markdown fences, no commentary, no thinking text.'
         },
         { role: 'user', content: prompt }
       ],
@@ -672,31 +675,12 @@ Respond ONLY with valid JSON:
     // able to inject absolute URLs, traversal, query strings, or non-strings
     // into the scan list, and a malformed response must not abort the scan.
     const MAX_AI_PATHS_PER_TIER = 400;
-    const sanitizePath = (input: unknown): string | null => {
-      if (typeof input !== 'string') return null;
-      let p = input.trim();
-      if (!p) return null;
-      // Reject absolute URLs, schemes, traversal, and protocol-relative paths.
-      if (/^[a-z][a-z0-9+.-]*:\/\//i.test(p)) return null;
-      if (p.startsWith('//')) return null;
-      if (p.includes('..')) return null;
-      // Drop query strings / fragments — they are not valid wordlist entries.
-      p = p.split('#')[0].split('?')[0].trim();
-      if (!p) return null;
-      if (!p.startsWith('/')) p = `/${p}`;
-      p = p.replace(/\/{2,}/g, '/');
-      if (p.length > 200) return null;
-      // Must look like a path of safe characters.
-      if (!/^\/[A-Za-z0-9._~\-\/%+@]*$/.test(p)) return null;
-      return p.replace(/\/+$/, '') || '/';
-    };
-
     const toPathList = (value: unknown): string[] => {
       if (!Array.isArray(value)) return [];
       const seen = new Set<string>();
       const out: string[] = [];
       for (const item of value) {
-        const clean = sanitizePath(item);
+        const clean = sanitizePathCandidate(item, 200);
         if (!clean) continue;
         const key = clean.toLowerCase();
         if (seen.has(key)) continue;
@@ -763,6 +747,7 @@ Respond ONLY with valid JSON:
 
     console.log(`[AuthHunt] Wordlist generated: Tier1=${tier1Paths.length}, Tier2=${tier2Paths.length}, Tier3=${tier3Paths.length}, Tier4=${tier4Paths.length}, Total=${totalPaths}`);
 
+    const aiPathCount = aiWordlist.highProbability.length + aiWordlist.mediumProbability.length + aiWordlist.lowProbability.length;
     const result = {
       highProbability: tier1Paths,
       mediumProbability: tier2Paths,
@@ -777,8 +762,17 @@ Respond ONLY with valid JSON:
       },
       detectedTechnologies: detectedTechs,
       reasoning: aiWordlist.reasoning || `Adaptive wordlist: ${detectedTechs.length} technologies detected, domain-specific paths generated, entropy-filtered for uniqueness.`,
-      generationMethod: 'adaptive-unlimited',
+      generationMethod: aiPathCount > 0 ? 'ai-assisted-adaptive' : 'adaptive-static',
       stopCondition: 'entropy-exhaustion',
+      ai: {
+        assisted: aiPathCount > 0,
+        provider: aiResult.provider,
+        model: aiResult.model,
+        latencyMs: aiResult.latencyMs,
+        cached: !!aiResult.cached,
+        suggestedPaths: aiPathCount,
+        degraded: aiPathCount === 0,
+      },
     };
 
     return new Response(

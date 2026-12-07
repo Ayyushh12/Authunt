@@ -2,6 +2,7 @@ import { createHash } from 'crypto';
 import * as http from 'http';
 import * as https from 'https';
 import { callAI } from '../ai-provider.js';
+import { sanitizeCredentialList } from '../lib/ai-sanitize.js';
 
 const corsHeaders = {
     'Access-Control-Allow-Origin': '*',
@@ -122,27 +123,52 @@ async function generateSmartWordlist(target: string, username: string, mode: 'pa
     const domain = target.split('.')[0];
     const year = new Date().getFullYear();
 
-    if (aiPrompt) {
-        try {
-            const result = await callAI({
-                purpose: 'Login Intruder Wordlist Gen',
-                messages: [
-                    {
-                        role: 'system',
-                        content: `You are an expert penetration testing AI. Generate a maximum of 50 ${mode} for brute-forcing against ${target}.
-The user provided the following instructions/context: "${aiPrompt}".
-Return ONLY a raw list of passwords/usernames separated by newlines, with no markdown, no quotes, no numbers formatting, and no extra text.`
-                    }
-                ]
-            });
+    // Always ask the provider for a targeted list; the response cache makes
+    // repeated runs against the same target effectively free. The operator's
+    // hint is optional — without it we still use the target and mode as context.
+    const context = (aiPrompt || '').trim()
+        || (mode === 'usernames'
+            ? `Common and target-derived usernames for ${target}, including role accounts and email-style names.`
+            : `Realistic default and target-derived passwords for ${target} and username "${username || 'unknown'}".`);
 
-            if (result.success && result.content) {
-                const aiList = result.content.split('\n').map(line => line.trim()).filter(Boolean);
-                if (aiList.length > 0) return aiList;
+    try {
+        const result = await callAI({
+            purpose: `Login Intruder ${mode} wordlist`,
+            json: true,
+            maxTokens: 900,
+            temperature: 0.45,
+            overallMs: 9000,
+            messages: [
+                {
+                    role: 'system',
+                    content: `You generate bounded credential candidates for an authorized penetration test.
+Return ONLY JSON in the shape {"values":["...","..."]}.
+Rules: at most 50 values; one credential per entry; no commentary, numbering, markdown or duplicates; values are case-sensitive; no newlines inside a value.`
+                },
+                {
+                    role: 'user',
+                    content: `Target: ${target}
+Mode: ${mode}
+Known username: ${username || 'unknown'}
+Operator context: "${context}"
+Generate ${mode} candidates ordered by likelihood, including target-derived and common default patterns.`
+                }
+            ]
+        });
+
+        if (result.success && result.content) {
+            const parsed = (() => {
+                try { return JSON.parse(result.content); } catch { return null; }
+            })();
+            const list = sanitizeCredentialList(parsed ?? result.content, { maxItems: 50, maxLength: 128 });
+            if (list.length >= 5) {
+                console.log(`[Intruder] AI ${mode} list via ${result.provider}/${result.model}: ${list.length} usable entries`);
+                return list;
             }
-        } catch (aiError) {
-            console.warn('[Intruder] AI wordlist generation failed, using static list:', aiError instanceof Error ? aiError.message : 'unknown');
+            console.warn('[Intruder] AI list had too few usable entries, using static list');
         }
+    } catch (aiError) {
+        console.warn('[Intruder] AI wordlist generation failed, using static list:', aiError instanceof Error ? aiError.message : 'unknown');
     }
 
     if (mode === 'usernames') {
