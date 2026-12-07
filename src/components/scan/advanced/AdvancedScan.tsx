@@ -688,7 +688,7 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
                                 disabled={isRunning}
                             />
                             <p className="mt-1.5 text-[10px] leading-snug text-muted-foreground/60">
-                                The hint only seeds candidate paths. Static filters, soft-404 calibration and content proofs still decide what is reported.
+                                The hint only seeds candidate paths. Static filters, soft-404 calibration and content proofs still decide what is reported. At depth 2+, a bounded parameter-discovery phase compares each candidate against two random-parameter controls.
                             </p>
                         </div>
                     </div>
@@ -754,7 +754,7 @@ export function AdvancedScan({ featureId, featureInfo }: { featureId: string; fe
                                 </select>
                             </div>
                         </div>
-                        {renderConfigNote('Active forgery tests only run after the token is proven to open a protected response. Tokens discovered in the page are reviewed structurally only.')}
+                        {renderConfigNote('Active forgery tests only run after the token is proven to open a protected response. Tokens discovered in the page are reviewed structurally only. Weak HS256 secrets are matched offline against a curated corpus and target-derived guesses.')}
                     </div>
                 );
             case 'cms':
