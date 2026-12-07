@@ -2078,7 +2078,7 @@ export const handler = async (req: Request): Promise<Response> => {
                     let reverified = 0;
                     let unstableFiltered = 0;
                     const controlCache = new Map<string, RawResponse | null>();
-                    const verificationCache = new Map<string, 'stable' | 'unstable'>();
+                    const verificationCache = new Map<string, 'stable' | 'unstable' | 'volatile'>();
                     const controlPath = `/authunt-control-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
                     const context: EvaluationContext = {
@@ -2203,7 +2203,10 @@ export const handler = async (req: Request): Promise<Response> => {
                                         unstableFiltered++;
                                         return null;
                                     }
-                                    if (cachedVerdict === 'stable') {
+                                    if (cachedVerdict === 'volatile') {
+                                        confidence = 'low';
+                                        verificationNote = ' | re-verify: body changed';
+                                    } else if (cachedVerdict === 'stable') {
                                         verificationNote = ' | re-verified';
                                     } else if (reverified < 60) {
                                         reverified++;
@@ -2222,7 +2225,6 @@ export const handler = async (req: Request): Promise<Response> => {
                                         });
 
                                         if (!confirm) {
-                                            verificationCache.set(verifyKey, 'stable');
                                             confidence = 'low';
                                             verificationNote = ' | re-verify: no response';
                                         } else if (confirm.status === 401 || confirm.status === 403 || confirm.status >= 500) {
@@ -2231,12 +2233,12 @@ export const handler = async (req: Request): Promise<Response> => {
                                             return null;
                                         } else if (confirm.status < 200 || confirm.status >= 300) {
                                             verificationCache.set(verifyKey, 'unstable');
-                                            confidence = 'low';
-                                            verificationNote = ` | re-verify: unstable (HTTP ${confirm.status})`;
+                                            unstableFiltered++;
+                                            return null;
                                         } else {
                                             const repeatSimilarity = bodySimilarity(confirm.body, makeBaseline(response));
                                             if (repeatSimilarity < 70) {
-                                                verificationCache.set(verifyKey, 'unstable');
+                                                verificationCache.set(verifyKey, 'volatile');
                                                 confidence = 'low';
                                                 verificationNote = ' | re-verify: body changed';
                                             } else {
