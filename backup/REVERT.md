@@ -14,6 +14,7 @@ imported by the app at runtime.
 | 403 accuracy (control probes) | `f1f69a3` | `09226a7` |
 | Whole-site recon (crawl/tech/paths) | `2572b67` | `3b4620e` |
 | Advanced security engine (12 modules) | `1a52cfe` | `33e999e` |
+| AI accuracy layer (provider + triage) | `f620dc5` | `74325c5` → `e85add8` |
 
 ## Baseline (403 bypasser & login intruder)
 
@@ -195,6 +196,59 @@ To revert **only** this UI pass after it has been committed:
 git revert --no-edit 5219901
 ```
 
+## AI accuracy layer (provider + grounded triage)
+
+| Item | Value |
+| --- | --- |
+| Baseline commit | `f620dc5` — *docs(backup): record advanced UI/UX pass and its revert path* |
+| Commit 1 | `74325c5` — *feat(ai): resilient multi-provider layer with JSON mode, cache and circuit breaker* |
+| Commit 2 | `f94d386` — *feat(ai): grounded triage and provider-health endpoints* |
+| Commit 3 | `e09930a` — *fix(ai): ground analysis, wordlist, intruder and fuzzer output* |
+| Commit 4 | `e85add8` — *feat(ui): surface AI triage, per-path insights and provider health* |
+| Verification harness | `scripts/e2e-ai.ts` (44 checks, offline mock Gemini/Groq/failure servers) |
+| New shared layer | `server/src/ai-provider.ts`, `server/src/lib/ai-sanitize.ts`, `server/src/lib/ai-triage.ts` |
+| New endpoints | `server/src/functions/advanced-ai.ts`, `server/src/functions/ai-health.ts` (+ `api/` wrappers) |
+
+What this change set adds:
+
+- **Structured JSON mode**: every accuracy-critical caller passes `json: true`,
+  so Gemini uses `responseMimeType` and Groq uses `response_format`. Gemini
+  hidden thinking is disabled for structured tasks (`thinkingBudget: 0`), which
+  fixes truncated `{"ok"` responses.
+- **Provider resilience**: per-provider timeouts bounded by an overall budget,
+  retries with backoff, a circuit breaker that skips a dead provider (e.g. a
+  401 NVIDIA key) instead of paying its full timeout, a short response cache and
+  in-flight request de-duplication.
+- **Shared sanitizers** in `ai-sanitize.ts`: path/credential sanitisation,
+  bounded string lists, severity normalisation, and removal of model-invented
+  URLs/CVEs that are not present in the machine evidence.
+- **Grounded triage** in `ai-triage.ts` + the `advanced-ai` endpoint: the model
+  may only explain the supplied finding IDs. It cannot add findings, change
+  severity, or invent evidence; invalid or invented items fall back to
+  deterministic per-module guidance. The endpoint validates the module, target
+  and finding count and runs inside an 18s budget.
+- **Provider health** in the `ai-health` endpoint and Settings UI: a live,
+  opt-in probe of each configured provider with model and latency.
+- **Scan analysis grounding**: `analyze-results.ts` adds `pathInsights` limited
+  to validated paths, caps `attackSurfaceScore` to the evidence ceiling,
+  de-duplicates recommendations, and returns `ai` provenance metadata.
+- **Other callers**: wordlist generation and the login intruder use JSON mode
+  and shared sanitizers; the fuzzer requests `{paths:[]}` and validates each
+  path. Each response reports whether AI actually contributed.
+- **UI**: `AdvancedScan.tsx` shows the triage overview, priority, next steps and
+  per-finding impact/verification/fix with retry and degraded states, and
+  includes them in copy/export. `ResultsPanel.tsx` renders per-path insights,
+  `AnalysisCard.tsx` shows AI-assisted vs evidence-only provenance, and
+  `Index.tsx` adds the provider test.
+
+To revert **only** the AI accuracy layer after it has been committed:
+
+```powershell
+git revert --no-edit e85add8 e09930a f94d386 74325c5
+```
+
+(Revert newest first. The triage/health-endpoint commit is `f94d386`.)
+
 To revert everything to the original v4.1 baseline (destructive):
 
 ```powershell
@@ -223,6 +277,10 @@ earlier scan/recon/403 work.
 `git revert 5219901` reverts only the advanced UI/UX pass (severity contract,
 filters, empty states, collapsible setup, line-buffered streaming, auto-scroll,
 fullscreen portal) and keeps the calibrated modules intact.
+
+`git revert e85add8 e09930a f94d386 74325c5` reverts only the AI accuracy layer
+(provider rewrite, sanitizers, grounded triage, provider health, grounded
+callers, AI UI) and keeps all scanner/recon/advanced-engine work intact.
 
 The snapshot files are byte-for-byte copies of the baseline versions. They were
 verified with SHA-256 before any edits.
@@ -310,7 +368,17 @@ $env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-recon-accuracy.
 
 # Advanced engine: 12 modules, false-positive traps + planted true positives (34 checks)
 $env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-advanced-engine.ts
+
+# AI layer: JSON mode, cascade, breaker, cache, sanitizers, grounding (44 checks)
+$env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-ai.ts
 ```
+
+The AI harness points the provider base URLs at local mock servers and blanks
+the real keys, so it is fully offline. It asserts that JSON mode is requested,
+a failed provider falls through to the next, the breaker skips a cooling
+provider, identical prompts are cached, invented URLs/CVEs/IDs are stripped, a
+provider outage degrades to deterministic guidance, and the scan-analysis
+endpoint cannot inflate the risk level, confidence or attack-surface score.
 
 An advanced-engine run must find the planted `.env`, `.git/HEAD`, cache poison,
 `alg:none`/empty-signature bypass, evaluated SSTI, unsigned CSRF form, empty
