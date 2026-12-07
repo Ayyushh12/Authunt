@@ -1,12 +1,15 @@
 /**
  * End-to-end accuracy harness for the 403 bypasser.
  *
- * Three controlled origins:
- *  A. secure      — /admin is genuinely 403 but several techniques really work.
- *  B. catch-all   — every request carrying a forwarding header gets a neutral
- *                   200 page for ANY path. These must NOT be reported as bypasses.
- *  C. login-wall  — /admin redirects to a login form. Reaching the form is not
- *                   access to protected content and must not count as a bypass.
+ * Eight controlled origins:
+ *  A. secure            — /admin is genuinely 403 but several techniques work.
+ *  B. catch-all         — forwarding headers get a neutral 200 for ANY path.
+ *  C. login-wall        — /admin redirects to a login form.
+ *  D. soft-404          — unknown paths return a generic 200 page.
+ *  E. encoded catch-all — encoded/case/unicode paths get a generic 200.
+ *  F. method tunnel     — only POST body `_method=GET` is allowed.
+ *  G. IPv6 spoof        — only IPv4-mapped IPv6 loopback is trusted.
+ *  H. unstable          — exactly one X-Original-URL request returns admin.
  *
  * Run: npx tsx scripts/e2e-403-bypass.ts
  */

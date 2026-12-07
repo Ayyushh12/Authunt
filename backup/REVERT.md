@@ -74,7 +74,7 @@ git revert --no-edit 09226a7
 | Refinement commit | `df75aef` — *fix(bypass): distinguish volatile from unstable re-verification verdicts* |
 | UI commit | `a74f745` — *feat(ui): surface 403 re-verification, unstable rejections and new categories* |
 | Advanced log commit | `2811d19` — *feat(advanced): keep merged 403 techniques and re-verification stats in logs* |
-| Verification harness | `scripts/e2e-403-bypass.ts` (31 checks, 8 mock origins) |
+| Verification harness | `scripts/e2e-403-bypass.ts` (30 checks, 8 mock origins) |
 | New data file | `server/src/lib/403-payloads.ts` |
 | Reference corpus | `PayloadsAllTheThings-master/` (gitignored, data only) |
 
@@ -410,7 +410,7 @@ they need no network access and no API keys:
 
 ```powershell
 # 403 accuracy: secure origin, catch-all, login wall, soft-404,
-# encoded catch-all, method tunnelling, IPv6 spoof, unstable 200 (31 checks)
+# encoded catch-all, method tunnelling, IPv6 spoof, unstable 200 (30 checks)
 $env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-403-bypass.ts
 
 # Scan accuracy: admin finder, sensitive files, tech fingerprint, wordlists (30 checks)
