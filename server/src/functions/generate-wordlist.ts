@@ -474,28 +474,73 @@ function generateDomainSpecificPaths(domain: string): { high: string[]; medium: 
   return { high, medium, low };
 }
 
-// Calculate entropy score for deduplication
-function calculateSimilarity(path1: string, path2: string): number {
-  const p1 = path1.toLowerCase().replace(/[^a-z0-9]/g, '');
-  const p2 = path2.toLowerCase().replace(/[^a-z0-9]/g, '');
-
-  if (p1 === p2) return 1;
-
-  const longer = p1.length > p2.length ? p1 : p2;
-  const shorter = p1.length > p2.length ? p2 : p1;
-
-  if (longer.includes(shorter)) return 0.8;
-
-  let matches = 0;
-  for (let i = 0; i < shorter.length; i++) {
-    if (longer.includes(shorter[i])) matches++;
-  }
-
-  return matches / longer.length;
+// Normalise a path for duplicate comparison without discarding meaningful
+// characters. Backup qualifiers (`.bak`, `.old`, `~`, `.swp`, `.save`) and
+// version/branch names (`main` vs `master`) must stay distinguishable: dropping
+// or collapsing them silently removes real discovery candidates.
+function normalizeForDedupe(path: string): string {
+  const withoutQuery = path.split('?')[0].trim().toLowerCase();
+  return withoutQuery.replace(/\/+/g, '/').replace(/\/+$/, '') || '/';
 }
 
-// Remove highly similar paths (entropy filtering)
-function deduplicateWithEntropy(paths: string[], threshold: number = 0.9): string[] {
+// The trailing filename qualifier (extension or editor/backup suffix).
+function pathQualifier(normalized: string): string {
+  const base = normalized.split('/').pop() || '';
+  const dot = base.lastIndexOf('.');
+  const tilde = base.lastIndexOf('~');
+  const index = Math.max(dot, tilde);
+  return index <= 0 ? '' : base.slice(index);
+}
+
+function levenshtein(a: string, b: string): number {
+  if (a === b) return 0;
+  if (!a.length) return b.length;
+  if (!b.length) return a.length;
+
+  let previous = new Array<number>(b.length + 1);
+  let current = new Array<number>(b.length + 1);
+  for (let j = 0; j <= b.length; j++) previous[j] = j;
+
+  for (let i = 1; i <= a.length; i++) {
+    current[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      current[j] = Math.min(
+        previous[j] + 1,
+        current[j - 1] + 1,
+        previous[j - 1] + cost,
+      );
+    }
+    const swap = previous;
+    previous = current;
+    current = swap;
+  }
+
+  return previous[b.length];
+}
+
+// Normalised edit similarity. Two paths whose trailing qualifier differs are
+// never considered duplicates, and near-identical paths need a very high score
+// (>= 0.95) before one is dropped. Erring on the side of a redundant probe is
+// safe; dropping `/wp-config.php.swp` or `/.git/refs/heads/master` is not.
+function calculateSimilarity(path1: string, path2: string): number {
+  const p1 = normalizeForDedupe(path1);
+  const p2 = normalizeForDedupe(path2);
+
+  if (p1 === p2) return 1;
+  if (pathQualifier(p1) !== pathQualifier(p2)) return 0;
+
+  const longest = Math.max(p1.length, p2.length, 1);
+  const shortest = Math.min(p1.length, p2.length);
+  // A length difference alone caps the achievable similarity at 0.95.
+  if ((longest - shortest) / longest >= 0.05) return 0;
+
+  return 1 - levenshtein(p1, p2) / longest;
+}
+
+// Remove only genuinely redundant paths (case/separator/trailing-slash
+// variants). Similarity filtering is deliberately conservative.
+function deduplicateWithEntropy(paths: string[], threshold: number = 0.95): string[] {
   const result: string[] = [];
 
   for (const path of paths) {
@@ -745,11 +790,12 @@ Respond ONLY with valid JSON:
     tier2Paths.push(...aiWordlist.mediumProbability.map(cleanPath));
     tier3Paths.push(...aiWordlist.lowProbability.map(cleanPath));
 
-    // PHASE 5: Entropy-based deduplication (not count-based)
-    tier1Paths = deduplicateWithEntropy([...new Set(tier1Paths)], 0.85);
-    tier2Paths = deduplicateWithEntropy([...new Set(tier2Paths)], 0.85);
-    tier3Paths = deduplicateWithEntropy([...new Set(tier3Paths)], 0.85);
-    tier4Paths = deduplicateWithEntropy([...new Set(tier4Paths)], 0.90);
+    // PHASE 5: Deduplicate only exact/near-identical variants. Distinct backup
+    // suffixes, branch names and extension variants are preserved.
+    tier1Paths = deduplicateWithEntropy([...new Set(tier1Paths)], 0.95);
+    tier2Paths = deduplicateWithEntropy([...new Set(tier2Paths)], 0.95);
+    tier3Paths = deduplicateWithEntropy([...new Set(tier3Paths)], 0.95);
+    tier4Paths = deduplicateWithEntropy([...new Set(tier4Paths)], 0.95);
 
     // Remove tier 2/3/4 duplicates from tier 1
     const tier1Set = new Set(tier1Paths.map(p => p.toLowerCase()));
