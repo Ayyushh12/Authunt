@@ -125,6 +125,17 @@ async function discoverParameters(target: Target, log: LogFn, cal: Calibration, 
   // as much as it differs from the probe, so it is not a discovery.
   const controlDelta = 1 - similarity(controlA, controlB);
 
+  // A marker that already appears on the untouched page or the controls is
+  // static text, not evidence that the parameter exposed anything.
+  const staticMarkerLabels = new Set(
+    PARAMETER_MARKERS
+      .filter(marker => [baseline, controlA, controlB].some(res => marker.pattern.test(res.text || '')))
+      .map(marker => marker.label),
+  );
+  const markerFor = (res: HttpResponse) => PARAMETER_MARKERS.find(
+    marker => !staticMarkerLabels.has(marker.label) && marker.pattern.test(res.text || ''),
+  );
+
   const params = HIDDEN_PARAMETERS
     .filter(name => !new RegExp(`[?&]${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}=`, 'i').test(target.path))
     .slice(0, depth === '3' ? 56 : 28);
@@ -148,7 +159,7 @@ async function discoverParameters(target: Target, log: LogFn, cal: Calibration, 
 
   const ordered = hits.sort((a, b) => {
     const rank = (entry: typeof a) => {
-      const marker = PARAMETER_MARKERS.find(m => m.pattern.test(entry.res.text || ''));
+      const marker = markerFor(entry.res);
       return marker ? (marker.severity === 'high' ? 0 : 1) : 2;
     };
     return rank(a) - rank(b);
@@ -157,7 +168,7 @@ async function discoverParameters(target: Target, log: LogFn, cal: Calibration, 
   let reported = 0;
   for (const hit of ordered) {
     if (reported >= 12) break;
-    const marker = PARAMETER_MARKERS.find(entry => entry.pattern.test(hit.res.text || ''));
+    const marker = markerFor(hit.res);
     if (marker) {
       reported++;
       log(`[${marker.severity.toUpperCase()}] Hidden parameter "${hit.name}" triggered ${marker.label} | ?${hit.name}=${encodeURIComponent(hit.value)} | ${describeResponse(hit.res)}`);
@@ -188,14 +199,17 @@ export async function runFuzzer(target: Target, log: LogFn, opt: Record<string, 
   log(`[DEBUG] Baseline: root ${cal.root ? `HTTP ${cal.root.status} ${cal.root.bytes.length}B` : 'unreachable'}, target ${cal.target ? `HTTP ${cal.target.status}` : 'unreachable'}${cal.catchAll ? ', catch-all 200 shell detected' : ''}`);
 
   const bases = new Set<string>(STATIC_SEEDS);
-  // Curated source-control, secret, management and CMS paths from the
-  // PayloadsAllTheThings corpus. Each candidate is still gated by the same
-  // calibration/content proof as every other fuzzer path.
+  // Exact curated paths are probed before crawl results and before extension
+  // mutations, so the per-depth cap can never silently drop a corpus path.
+  // Each candidate is still gated by the same calibration/content proof as
+  // every other fuzzer path.
+  const paths = new Set<string>();
+  const targetPath = target.path.split('?')[0];
+  if (targetPath && targetPath.startsWith('/')) paths.add(targetPath);
   for (const entry of CORPUS_DISCOVERY_PATHS) {
-    const clean = entry.path.replace(/^\/+|\/+$/g, '');
-    if (clean) bases.add(clean);
+    const exact = normalizePath(entry.path);
+    if (exact) paths.add(exact);
   }
-  const paths = new Set<string>([target.path.split('?')[0]]);
 
   // ── robots.txt ──
   const robots = await request(`${target.origin}/robots.txt`, { timeoutMs: 4000 });
@@ -290,7 +304,9 @@ export async function runFuzzer(target: Target, log: LogFn, opt: Record<string, 
   }
 
   const extensions = extensionsFor(opt.ext);
-  const payloadPaths: string[] = [];
+  // Exact paths (curated corpus, target, robots/sitemap/links) come first,
+  // then generated extension mutations.
+  const payloadPaths: string[] = [...paths];
   for (const base of bases) {
     if (!base) continue;
     for (const ext of extensions) {
@@ -300,7 +316,6 @@ export async function runFuzzer(target: Target, log: LogFn, opt: Record<string, 
       if (path) payloadPaths.push(path);
     }
   }
-  paths.forEach(path => payloadPaths.push(path));
 
   const uniquePaths = [...new Set(payloadPaths)].filter(path => path.length <= 260);
   const cap = depth === '1' ? 220 : depth === '3' ? 900 : 500;

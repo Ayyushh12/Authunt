@@ -89,13 +89,22 @@ export async function runWafDetection(target: Target, log: LogFn, opt: Record<st
   let blockedCount = 0;
   let bypassCandidates = 0;
 
+  // Every request is bounded by the module deadline. Checking only between
+  // payloads (after up to four sequential 5s requests) could overrun the
+  // 60s function limit and lose the result summary.
+  const budgetedRequest = async (url: string, options: Parameters<typeof request>[1] = {}) => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 300) return null;
+    return request(url, { ...options, timeoutMs: Math.min(options?.timeoutMs ?? 5000, remaining) });
+  };
+
   for (const payload of WAF_PAYLOADS) {
     if (Date.now() >= deadline) {
       log(`[INFO] Time budget reached; remaining WAF payloads were skipped.`);
       break;
     }
     const standardUrl = appendQuery(target.url.toString(), 'waf_test', payload.value);
-    const standard = await request(standardUrl, { timeoutMs: 5000 });
+    const standard = await budgetedRequest(standardUrl);
     if (!standard) {
       log(`[DEBUG] ${payload.name}: no response`);
       continue;
@@ -132,7 +141,7 @@ export async function runWafDetection(target: Target, log: LogFn, opt: Record<st
     if (!primary) {
       variants.push({
         name: 'JSON body encapsulation',
-        res: await request(target.url.toString(), {
+        res: await budgetedRequest(target.url.toString(), {
           method: 'POST',
           timeoutMs: 5000,
           headers: { 'Content-Type': 'application/json' },
@@ -140,19 +149,19 @@ export async function runWafDetection(target: Target, log: LogFn, opt: Record<st
         }),
       });
     } else {
-      variants.push({ name: primary.name, res: await request(queryUrl(primary.encode(payload.value, payload.kind)), { timeoutMs: 5000 }) });
+      variants.push({ name: primary.name, res: await budgetedRequest(queryUrl(primary.encode(payload.value, payload.kind)), { timeoutMs: 5000 }) });
     }
 
     // Always include a second, independent mutation. Parameter pollution and
     // multipart encapsulation exercise different parser layers.
     const secondary = WAF_ENCODERS.find(entry => entry !== primary && entry.name !== primary?.name);
     if (secondary) {
-      variants.push({ name: secondary.name, res: await request(queryUrl(secondary.encode(payload.value, payload.kind)), { timeoutMs: 5000 }) });
+      variants.push({ name: secondary.name, res: await budgetedRequest(queryUrl(secondary.encode(payload.value, payload.kind)), { timeoutMs: 5000 }) });
     }
-    variants.push({ name: 'parameter pollution', res: await request(appendQuery(appendQuery(target.url.toString(), 'waf_test', '1'), 'waf_test', payload.value), { timeoutMs: 5000 }) });
+    variants.push({ name: 'parameter pollution', res: await budgetedRequest(appendQuery(appendQuery(target.url.toString(), 'waf_test', '1'), 'waf_test', payload.value), { timeoutMs: 5000 }) });
     variants.push({
       name: 'multipart body encapsulation',
-      res: await request(target.url.toString(), {
+      res: await budgetedRequest(target.url.toString(), {
         method: 'POST',
         timeoutMs: 5000,
         headers: { 'Content-Type': 'multipart/form-data; boundary=authuntboundary' },
