@@ -104,7 +104,6 @@ export const RATE_LIMIT_HEADERS: HeaderProbe[] = [
   { name: 'X-Azure-SocketIP', value: '127.0.0.1' },
   { name: 'X-Cluster-Client-IP', value: '127.0.0.1' },
   { name: 'X-ProxyUser-Ip', value: '127.0.0.1' },
-  { name: 'X-Forwarded-Host', value: '127.0.0.1' },
 ];
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -147,7 +146,10 @@ export const CACHE_PATH_VARIANTS: Array<{ name: string; path: string }> = [
   { name: 'dot segment', path: '{base}/./authunt-{nonce}.css' },
   { name: 'dot-dot segment', path: '{base}/../authunt-{nonce}.css' },
   { name: 'trailing dot', path: '{base}/authunt-{nonce}.' },
-  { name: 'query suffix', path: '{base}?authunt-{nonce}.css' },
+  // A literal `?` starts the query string, so it cannot test the path parser.
+  // The encoded form survives URL construction and is decoded by front ends
+  // that treat `%3f` as a path delimiter.
+  { name: 'encoded question mark', path: '{base}%3fauthunt-{nonce}.css' },
 ];
 
 // ────────────────────────────────────────────────────────────────────────────

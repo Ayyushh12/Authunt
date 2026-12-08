@@ -54,6 +54,7 @@ export async function runTimestampInjector(target: Target, log: LogFn, opt: Reco
     log(`[INFO] Cache smuggling needs a desync-capable front end and a second request to prove; this run focuses on cache-key and deception tests instead of simulating a desync.`);
   }
   let confirmed = 0;
+  let deceptionCandidateLogged = false;
 
   // ── Web cache poisoning: reflection is not enough; re-request the same key. ──
   if (tactic !== 'delimiter' && tactic !== 'smuggle') {
@@ -126,9 +127,14 @@ export async function runTimestampInjector(target: Target, log: LogFn, opt: Reco
         break;
       }
       if (isCacheable(first)) {
-        confirmed++;
-        log(`[MEDIUM] Cache deception candidate: the origin ignores the ${suffix} suffix and returns dynamic HTML; the response is marked cacheable but no cache hit was observed.`);
-        break;
+        // A cacheable directive only means the response *could* be cached. It
+        // is not proof that a shared cache stored it, so this is review-only.
+        // Every suffix usually behaves the same; report the candidate once.
+        if (!deceptionCandidateLogged) {
+          deceptionCandidateLogged = true;
+          log(`[WARN] Cache deception candidate: the origin ignores a static suffix and returns dynamic HTML marked cacheable, but no cache hit was observed. Not counted; manual verification of the cache tier is required.`);
+        }
+        continue;
       }
       log(`[INFO] ${suffix} decoy returned dynamic content but is not cacheable (${first.headers['cache-control'] || 'no cache-control'}). Not counted.`);
     }
@@ -137,10 +143,14 @@ export async function runTimestampInjector(target: Target, log: LogFn, opt: Reco
   // ── Cache-key confusion / delimiter discrepancy. ──
   if (tactic === 'delimiter' || tactic === 'unkeyed') {
     log(`[ACTIVE] Phase 3: delimiter and cache-key confusion (${CACHE_PATH_VARIANTS.length} path shapes)`);
-    const base = target.path.replace(/\/$/, '');
+    // Build from the pathname only. Keeping the query string would produce
+    // malformed shapes like `/page?x=1;authunt-...`, and a literal `?` in a
+    // variant starts the query instead of testing the path parser.
+    const base = target.path.split('?')[0].replace(/\/+$/, '');
     for (const variant of CACHE_PATH_VARIANTS) {
       if (Date.now() >= deadline) break;
-      const variantPath = variant.path.replace('{base}', base).replace('{nonce}', nonce);
+      const replaced = variant.path.replace('{base}', base).replace('{nonce}', nonce);
+      const variantPath = replaced.startsWith('/') ? replaced : `/${replaced}`;
       const url = appendQuery(`${target.origin}${variantPath}`, 'authunt_cb', nonce);
       const first = await request(url, { timeoutMs: 6000 });
       const second = await request(url, { timeoutMs: 6000 });
@@ -165,6 +175,6 @@ export async function runTimestampInjector(target: Target, log: LogFn, opt: Reco
     log(`[INFO] PURGE and an invalid control method both returned 2xx; the server treats unknown methods generically, so PURGE is not confirmed.`);
   }
 
-  log(`[DONE] Cache analysis complete: ${confirmed} reported issue(s)/candidate(s).`);
+  log(`[DONE] Cache analysis complete: ${confirmed} confirmed issue(s).`);
   if (confirmed === 0) log(`[INFO] No cache poisoning or deception was confirmed. Reflection alone is deliberately not counted.`);
 }

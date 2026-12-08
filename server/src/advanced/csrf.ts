@@ -138,10 +138,18 @@ function sameOutcome(a: HttpResponse | null, b: HttpResponse | null): boolean {
   return similarity(a, b) >= 0.9;
 }
 
+const REDIRECT_REJECT = /(?:^|[/?&=._-])(?:login|signin|sign-in|auth|sso|oauth)(?:[/?&=._-]|$)|(?:[?&](?:error|err|failure|failed|invalid|expired|denied|forbidden|csrf)=)|(?:invalid|expired|denied|forbidden)[-_/]/i;
+
 function isAccepted(res: HttpResponse | null): boolean {
   if (!res) return false;
   if (![200, 201, 202, 204, 301, 302, 303, 307, 308].includes(res.status)) return false;
-  if (res.status >= 300 && res.status < 400 && /login|signin|sign-in|auth|sso|oauth/i.test(res.location)) return false;
+  if (res.status >= 300 && res.status < 400) {
+    // A redirect back to the form or to a login/error route is a rejection
+    // carried in the Location header, not an accepted submission. Redirect
+    // bodies are usually empty, so ERROR_MARKERS alone cannot see it.
+    const location = res.location || '';
+    if (REDIRECT_REJECT.test(location)) return false;
+  }
   if (isAuthPage(res.body, res.url)) return false;
   if (ERROR_MARKERS.test(res.text || '')) return false;
   return true;
@@ -260,16 +268,20 @@ export async function runCSRFTracker(target: Target, log: LogFn, opt: Record<str
         body: variant.body,
       })));
 
-      let bypasses = 0;
+      // Collapse all successful variants for this form into a single finding.
+      // Ten bypasses of the same unenforced token are one weakness, not ten.
+      const bypasses: Array<{ name: string; status: number }> = [];
       for (let i = 0; i < variants.length; i++) {
         const res = results[i];
         if (isAccepted(res) && !isSoft404(res, cal) && sameOutcome(validRes, res)) {
-          bypasses++;
-          issues++;
-          log(`[HIGH] CSRF token bypass confirmed on ${form.action}: ${variants[i].name} produced the same accepted response as the real token (HTTP ${res?.status}).`);
+          bypasses.push({ name: variants[i].name, status: res?.status ?? 0 });
         }
       }
-      if (bypasses === 0) {
+      if (bypasses.length > 0) {
+        issues++;
+        const names = bypasses.map(entry => entry.name).join(', ');
+        log(`[HIGH] CSRF token bypass confirmed on ${form.action}: ${names} produced the same accepted response as the real token (HTTP ${bypasses[0].status}).`);
+      } else {
         log(`[INFO] ${label}: every randomised, blank, omitted and duplicated token was rejected or changed the response. Token enforcement looks present.`);
       }
     } else {

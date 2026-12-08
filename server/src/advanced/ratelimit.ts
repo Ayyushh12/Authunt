@@ -45,6 +45,18 @@ export async function runRateLimit(target: Target, log: LogFn, opt: Record<strin
     return isRateLimitPage(res) && similarity(res, baseline) < 0.9;
   };
 
+  if (responses.length === 0) {
+    // Timeouts are not evidence that the endpoint is unlimited.
+    log(`[INFO] No response was received for any of the ${burst} burst requests. Rate limiting cannot be assessed, so the result is inconclusive (network/timeout failure, not "no rate limiting").`);
+    log(`[DONE] Rate-limit assessment incomplete: no responses.`);
+    return;
+  }
+  if (responses.length < Math.ceil(burst / 2)) {
+    log(`[WARN] Only ${responses.length}/${burst} burst requests returned a response. The result is inconclusive and is not reported as "no rate limiting".`);
+    log(`[DONE] Rate-limit assessment incomplete: insufficient responses.`);
+    return;
+  }
+
   const limited = responses.filter(item => limitedResponse(item.res));
   const statuses: Record<string, number> = {};
   for (const item of responses) statuses[String(item.res.status)] = (statuses[String(item.res.status)] || 0) + 1;
@@ -90,6 +102,23 @@ export async function runRateLimit(target: Target, log: LogFn, opt: Record<strin
     }
   }
 
+  // HEAD has no body, so similarity cannot be used. Compare the response
+  // metadata with the baseline instead; a bare 2xx is not proof that the
+  // normal page was served.
+  function headLooksNormal(res: HttpResponse | null, baselineRes: HttpResponse | null): boolean {
+    if (!res || !baselineRes) return false;
+    if (isRateLimitPage(res)) return false;
+    const contentType = (res.contentType || '').split(';')[0].trim().toLowerCase();
+    const baselineType = (baselineRes.contentType || '').split(';')[0].trim().toLowerCase();
+    if (contentType && baselineType && contentType !== baselineType) return false;
+    const length = Number(res.headers['content-length']);
+    const baselineLength = Number(baselineRes.headers['content-length']);
+    if (!Number.isFinite(length) || !Number.isFinite(baselineLength) || baselineLength <= 0) {
+      return false;
+    }
+    return Math.abs(length - baselineLength) / baselineLength <= 0.25;
+  }
+
   if (!limitExpired) {
     await sleep(350);
     if (await stillLimited()) {
@@ -106,7 +135,9 @@ export async function runRateLimit(target: Target, log: LogFn, opt: Record<strin
         });
         if (!methodRes || methodRes.status < 200 || methodRes.status >= 300 || isRateLimitPage(methodRes)) continue;
         // HEAD has no body; POST/OPTIONS should still look like the normal page.
-        const looksNormal = method === 'HEAD' || similarity(methodRes, baseline) >= 0.72;
+        const looksNormal = method === 'HEAD'
+          ? headLooksNormal(methodRes, baseline)
+          : similarity(methodRes, baseline) >= 0.72;
         if (looksNormal) {
           bypassed++;
           log(`[HIGH] Rate-limit bypass confirmed by switching to ${method}: a control GET was still limited, but the ${method} request returned the normal response (HTTP ${methodRes.status}).`);

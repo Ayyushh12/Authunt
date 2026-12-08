@@ -342,11 +342,18 @@ export async function runJwtDetector(target: Target, log: LogFn, opt: Record<str
           }
         }
         if (elevatedAccepted && elevatedRes) {
-          confirmed++;
           const sameContent = !!authenticated && similarity(elevatedRes, authenticated) >= 0.97;
-          log(`[CRITICAL] A re-signed token with elevated claim value ${JSON.stringify(elevatedValue)} was accepted on ${target.path}${sameContent ? ' (same content as the original token, so this endpoint does not branch on the claim)' : ''}. Privilege forgery is real.`);
+          if (sameContent) {
+            // The secret recovery above is already the confirmed finding. A
+            // re-signed token with the same effective claims proving nothing
+            // extra must not be counted a second time or escalated further.
+            log(`[INFO] A re-signed token with claim value ${JSON.stringify(elevatedValue)} was accepted, but the response is identical to the original token. This endpoint does not branch on that claim, so it does not add a privilege-escalation finding.`);
+          } else {
+            confirmed++;
+            log(`[CRITICAL] A re-signed token with elevated claim value ${JSON.stringify(elevatedValue)} returned different protected content on ${target.path}. Because the signing secret is known, an attacker can mint that identity.`);
+          }
         } else {
-          log(`[HIGH] The recovered secret still proves signature forgery, but no elevated claim value was accepted by this endpoint. Test the claims against the authorization endpoint that issues the token.`);
+          log(`[INFO] The recovered secret already proves signature forgery, but no elevated claim value changed the response on this endpoint. Test the claims against the authorization endpoint that issues the token.`);
         }
       }
     }
