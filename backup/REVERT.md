@@ -17,6 +17,7 @@ Nothing here is imported by the app at runtime.
 | AI accuracy layer (provider + triage) | `f620dc5` | `74325c5` → `e85add8` |
 | 403 precision (shape-aware controls) | `6af72c3` | `ad86af1` → `df75aef` |
 | Payload corpus wiring (advanced modules) | `8166e78` | `3edfcb1` → `7087553` |
+| Post-corpus accuracy audit | `3a8c955` | `2880f23` → `e42d369` |
 
 ## Baseline (403 bypasser & login intruder)
 
@@ -279,7 +280,7 @@ What this change set adds:
 - **CSRF**: blank, omitted, duplicated and literal `null` token variants, plus a
   foreign `Origin`/`Referer` check on a proven unsigned success. A missing token
   alone is still a review item, and destructive actions are never submitted.
-- **Rate limit**: 21 forwarding/client-IP headers and POST/HEAD/OPTIONS method
+- **Rate limit**: 20 forwarding/client-IP headers and POST/HEAD/OPTIONS method
   evasion. Every bypass still needs a still-limited control request at the same
   moment.
 - **Cache**: 12 unkeyed headers, 12 deception suffixes and 10 cache-key path
@@ -305,6 +306,62 @@ git revert --no-edit 7087553 3df4899 2aefa02 3edfcb1
 
 (Revert newest first. The corpus file is introduced by `3edfcb1`, so reverting
 that commit also removes `server/src/lib/payload-corpus.ts`.)
+
+## Post-corpus accuracy audit
+
+| Item | Value |
+| --- | --- |
+| Baseline commit | `3a8c955` — *docs(backup): record payload-corpus change set and revert path* |
+| Wordlist commit | `2880f23` — *fix(wordlist): preserve distinct corpus paths during dedupe* |
+| Evidence commit | `8ba6c21` — *fix(advanced): correct JWT, CSRF, rate-limit and cache evidence* |
+| Budget/path commit | `056f2e2` — *fix(advanced): bound WAF budget and prioritize corpus discovery paths* |
+| Classification commit | `e42d369` — *fix(advanced): merge sensitive classifications and validate CMS config paths* |
+| Verification harnesses | `scripts/e2e-advanced-engine.ts` (43), `scripts/e2e-403-bypass.ts` (30), `scripts/e2e-ai.ts` (44), `scripts/e2e-recon-accuracy.ts` (21), `scripts/e2e-scan-accuracy.ts` (30) |
+
+What this audit fixes:
+
+- **Wordlist dedupe no longer drops real paths.** The old substring scoring
+  collapsed distinct qualifiers and branch names. The replacement uses
+  normalised edit similarity and never merges paths whose trailing
+  extension/backup qualifier differs, so `/wp-config.php.{bak,old,~,save,swp,txt}`,
+  `/.git/refs/heads/{main,master}` and `/graphiql` survive. Verified with a
+  probe that now keeps all 33 curated paths.
+- **JWT counts are honest.** A re-signed token that returns the same content as
+  the original no longer increments the confirmed count or claims privilege
+  forgery; the already-proven weak-secret recovery is the single critical
+  finding. A different protected response is still critical.
+- **CSRF findings are aggregated.** Blank, randomised, omitted and duplicated
+  token variants now produce one `[HIGH]` finding per unenforced form, not up
+  to eleven. Redirects carrying login or error markers in `Location` are
+  treated as rejections.
+- **Rate limiting is reported accurately.** A burst with no responses (or fewer
+  than half) is inconclusive rather than "no rate limiting". `X-Forwarded-Host`
+  was removed from the client-IP corpus. HEAD bypasses must match the baseline
+  content type and content length instead of accepting any 2xx.
+- **Cache evidence is not inflated.** A deception candidate with only
+  `Cache-Control: public` and no cache hit is a single `[WARN]`, not a counted
+  `[MEDIUM]`. Path variants are built from the pathname only, and the broken
+  literal `?` variant became `%3f`.
+- **WAF respects the function budget.** The deadline is checked before every
+  request, including variants, so slow payload sets cannot overrun 60s.
+- **Fuzzer corpus coverage is guaranteed.** Exact corpus paths are tested before
+  crawl results and extension mutations, so the depth cap cannot starve them.
+  Hidden-parameter markers already present on the baseline or controls are
+  ignored as static text.
+- **Sensitive and CMS classifications are accurate.** Duplicate sensitive
+  paths keep the highest severity and the richer category; source-map findings
+  now count toward exposed/empty-state. WordPress debug log and backups,
+  Drupal `settings.php` and Joomla `configuration.php` are validated with
+  content proof, so the curated CMS entries are no longer dead.
+
+To revert **only** this audit after it has been committed:
+
+```powershell
+git revert --no-edit e42d369 056f2e2 8ba6c21 2880f23
+```
+
+(Revert newest first. The changes are independent of the corpus-wiring commits,
+so this keeps the curated corpus and the calibrated engines intact.)
 
 ## AI accuracy layer (provider + grounded triage)
 
@@ -396,6 +453,11 @@ callers, AI UI) and keeps all scanner/recon/advanced-engine work intact.
 wiring (corpus data file, JWT/CSRF/rate-limit/cache and WAF/CMS/fuzzer/file
 wiring, harness checks, UI copy) and keeps the calibrated engines and the 403
 precision work intact.
+
+`git revert e42d369 056f2e2 8ba6c21 2880f23` reverts only the post-corpus
+accuracy audit (wordlist dedupe, JWT/CSRF/rate-limit/cache evidence, WAF budget,
+fuzzer path priority, sensitive/CMS classification) and keeps the curated
+corpus and all earlier engines intact.
 
 The snapshot files are byte-for-byte copies of the baseline versions. They were
 verified with SHA-256 before any edits.
