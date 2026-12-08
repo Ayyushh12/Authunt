@@ -12,6 +12,18 @@ import {
   sanitizePreview,
 } from './shared.js';
 
+function looksDrupalSettings(body: string): boolean {
+  return /\$databases\s*=\s*(?:\[|array\s*\()/i.test(body) ||
+    /['"]hash_salt['"]\s*=>/i.test(body) ||
+    (/\$databases\s*\[/i.test(body) && /['"]default['"]/i.test(body) && /['"]database['"]/i.test(body));
+}
+
+function looksJoomlaConfig(body: string): boolean {
+  return /class\s+JConfig/i.test(body) ||
+    (/\$password\s*=\s*['"]/.test(body) && /\$db\s*=\s*['"]/.test(body)) ||
+    (/\$host\s*=\s*['"]/.test(body) && /\$user\s*=\s*['"]/.test(body));
+}
+
 async function checkWordPress(target: Target, log: LogFn, aggressive: boolean, cal: Calibration, deadline: number): Promise<number> {
   let findings = 0;
 
@@ -61,12 +73,27 @@ async function checkWordPress(target: Target, log: LogFn, aggressive: boolean, c
         log(`[CRITICAL] WordPress config backup exposed: ${path} | ${verdict.reason} | ${sanitizePreview(res.body, 200)}`);
       }
     }
+
+    // The debug log and backups directory are curated high-value paths that
+    // are not wp-config files; validate them with the same content rules.
+    const extraPaths = CMS_PATHS.wordpress
+      .filter(entry => /wp-content\/(?:debug\.log|backups\/)/.test(entry.path))
+      .map(entry => entry.path);
+    for (const path of extraPaths) {
+      if (Date.now() >= deadline) break;
+      const res = await request(`${target.origin}${path}`, { timeoutMs: 4000 });
+      if (!res || res.status !== 200 || isSoft404(res, cal)) continue;
+      const verdict = validateSensitivePayload(path, res.body, res.bytes, res.contentType);
+      if (!verdict.valid) continue;
+      findings++;
+      log(`[HIGH] WordPress path exposed: ${path} | ${verdict.reason} | ${sanitizePreview(res.body, 200)}`);
+    }
   }
 
   return findings;
 }
 
-async function checkDrupal(target: Target, log: LogFn): Promise<number> {
+async function checkDrupal(target: Target, log: LogFn, cal: Calibration, deadline: number): Promise<number> {
   let findings = 0;
   for (const path of ['/CHANGELOG.txt', '/core/CHANGELOG.txt']) {
     const res = await request(`${target.origin}${path}`, { timeoutMs: 4000 });
@@ -77,6 +104,20 @@ async function checkDrupal(target: Target, log: LogFn): Promise<number> {
       break;
     }
   }
+
+  // settings.php is only exposed when PHP source is served instead of being
+  // executed; require the Drupal configuration structure before counting it.
+  for (const entry of CMS_PATHS.drupal.filter(item => /settings\.php/.test(item.path))) {
+    if (Date.now() >= deadline) break;
+    const res = await request(`${target.origin}${entry.path}`, { timeoutMs: 4000 });
+    if (!res || res.status !== 200 || isSoft404(res, cal)) continue;
+    const verdict = validateSensitivePayload(entry.path, res.body, res.bytes, res.contentType);
+    if (verdict.valid || looksDrupalSettings(res.body)) {
+      findings++;
+      log(`[CRITICAL] Drupal settings file exposed: ${entry.path} | ${verdict.valid ? verdict.reason : 'Drupal $databases/hash_salt structure'} | ${sanitizePreview(res.body, 200)}`);
+    }
+  }
+
   const login = await request(`${target.origin}/user/login`, { timeoutMs: 4000 });
   if (login && login.status === 200 && isAuthPage(login.body, login.url)) {
     log(`[INFO] Drupal login page confirmed at /user/login.`);
@@ -84,7 +125,7 @@ async function checkDrupal(target: Target, log: LogFn): Promise<number> {
   return findings;
 }
 
-async function checkJoomla(target: Target, log: LogFn): Promise<number> {
+async function checkJoomla(target: Target, log: LogFn, cal: Calibration, deadline: number): Promise<number> {
   let findings = 0;
   const admin = await request(`${target.origin}/administrator/`, { timeoutMs: 4000 });
   if (admin && admin.status === 200 && isAuthPage(admin.body, admin.url)) {
@@ -94,6 +135,19 @@ async function checkJoomla(target: Target, log: LogFn): Promise<number> {
   if (readme && readme.status === 200 && /Joomla!/i.test(readme.body) && readme.body.length < 20_000) {
     findings++;
     log(`[LOW] Joomla README exposed at /README.txt.`);
+  }
+
+  // configuration.php is normally executed by PHP; only a source/bak copy that
+  // still contains the JConfig/Db credentials is an exposure.
+  for (const entry of CMS_PATHS.joomla.filter(item => /configuration\.php/.test(item.path))) {
+    if (Date.now() >= deadline) break;
+    const res = await request(`${target.origin}${entry.path}`, { timeoutMs: 4000 });
+    if (!res || res.status !== 200 || isSoft404(res, cal)) continue;
+    const verdict = validateSensitivePayload(entry.path, res.body, res.bytes, res.contentType);
+    if (verdict.valid || looksJoomlaConfig(res.body)) {
+      findings++;
+      log(`[CRITICAL] Joomla configuration exposed: ${entry.path} | ${verdict.valid ? verdict.reason : 'JConfig credential structure'} | ${sanitizePreview(res.body, 200)}`);
+    }
   }
   return findings;
 }
@@ -184,11 +238,11 @@ export async function runCMSScanner(target: Target, log: LogFn, opt: Record<stri
   }
   if (isDrupal) {
     log(`[ACTIVE] Drupal-specific checks`);
-    findings += await checkDrupal(target, log);
+    findings += await checkDrupal(target, log, cal, deadline);
   }
   if (isJoomla) {
     log(`[ACTIVE] Joomla-specific checks`);
-    findings += await checkJoomla(target, log);
+    findings += await checkJoomla(target, log, cal, deadline);
   }
   if (aggressive) {
     log(`[ACTIVE] Framework exposure checks`);

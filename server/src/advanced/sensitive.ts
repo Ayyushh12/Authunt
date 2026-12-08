@@ -60,8 +60,21 @@ function probesFor(scope: string | undefined): Probe[] {
     }
   }
 
+  // Keep the strongest classification for a duplicated path. Replacing the
+  // last occurrence blindly would let a generic corpus entry downgrade a
+  // richer recon definition (or the reverse), skewing scope filters and score.
   const unique = new Map<string, Probe>();
-  for (const probe of all) unique.set(probe.path, probe);
+  for (const probe of all) {
+    const existing = unique.get(probe.path);
+    if (!existing) {
+      unique.set(probe.path, probe);
+      continue;
+    }
+    if (SEVERITY_ORDER[probe.severity] < SEVERITY_ORDER[existing.severity]) {
+      // Take the higher severity but preserve the more specific category.
+      unique.set(probe.path, { ...probe, category: existing.category || probe.category });
+    }
+  }
   let list = [...unique.values()];
 
   if (scope === 'configs') {
@@ -104,6 +117,7 @@ export async function runNessusLoader(target: Target, log: LogFn, opt: Record<st
   }
 
   let exposed = 0;
+  let sourceMaps = 0;
   let protectedCount = 0;
   let rejected = 0;
   let tested = 0;
@@ -158,12 +172,13 @@ export async function runNessusLoader(target: Target, log: LogFn, opt: Record<st
       const mapRes = await request(`${target.origin}${script}.map`, { timeoutMs: 4000, maxBytes: 3_000_000 });
       if (mapRes && mapRes.status === 200 && sourceMapLooksValid(mapRes.body) && !looksLikeHtml(mapRes.body, mapRes.contentType)) {
         exposed++;
+        sourceMaps++;
         log(`[SUCCESS] [MEDIUM] JavaScript source map exposed: ${script}.map | ${mapRes.bytes.length}B (source code can be reconstructed)`);
       }
     }
   }
 
   const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
-  log(`[DONE] Sensitive scan complete in ${elapsed}s: ${tested} tested, ${exposed} validated exposure(s), ${protectedCount} protected, ${rejected} rejected as soft-404/no proof.`);
-  if (results.length === 0) log(`[INFO] No sensitive file passed content validation. A 200 status alone is never counted.`);
+  log(`[DONE] Sensitive scan complete in ${elapsed}s: ${tested} tested, ${exposed} validated exposure(s)${sourceMaps ? ` (${sourceMaps} source map${sourceMaps === 1 ? '' : 's'})` : ''}, ${protectedCount} protected, ${rejected} rejected as soft-404/no proof.`);
+  if (results.length === 0 && sourceMaps === 0) log(`[INFO] No sensitive file passed content validation. A 200 status alone is never counted.`);
 }
