@@ -789,6 +789,66 @@ export const TECH_PATHS: Record<string, { high: string[]; medium: string[]; low:
     medium: ['/index.php/login', '/application/', '/system/'],
     low: ['/application/config/database.php', '/application/config/config.php', '/.env'],
   },
+  // ── Modern JavaScript frameworks (runtime markers in fingerprint-tech) ──
+  // These frameworks rarely ship an admin panel, so the useful surface is the
+  // API routes, dev/build artifacts and environment files that commonly leak.
+  'SvelteKit': {
+    high: ['/admin', '/api'],
+    medium: ['/api/', '/_app/version.json', '/_app/immutable/'],
+    low: ['/.env', '/svelte.config.js', '/vite.config.js', '/package.json'],
+  },
+  'Remix': {
+    high: ['/admin', '/api'],
+    medium: ['/api/', '/__manifest', '/build/manifest.json'],
+    low: ['/.env', '/remix.config.js', '/package.json'],
+  },
+  'Astro': {
+    high: ['/admin', '/api'],
+    medium: ['/api/', '/_astro/'],
+    low: ['/.env', '/astro.config.mjs', '/package.json'],
+  },
+  'Qwik': {
+    high: ['/admin', '/api'],
+    medium: ['/api/', '/_qwik/'],
+    low: ['/.env', '/qwik.config.ts', '/package.json'],
+  },
+  'Ember.js': {
+    high: ['/admin', '/api'],
+    medium: ['/api/', '/assets/'],
+    low: ['/tests/index.html', '/config/environment.js', '/.env'],
+  },
+  'RedwoodJS': {
+    high: ['/admin', '/api'],
+    medium: ['/api/', '/graphql'],
+    low: ['/.env', '/redwood.toml', '/package.json'],
+  },
+  'Hono': {
+    high: ['/admin', '/api'],
+    medium: ['/api/', '/api/v1/'],
+    low: ['/.env', '/package.json'],
+  },
+  'React': {
+    high: ['/admin', '/api'],
+    medium: ['/api/', '/static/js/', '/asset-manifest.json', '/manifest.json'],
+    low: ['/.env', '/config.json', '/package.json'],
+  },
+  'Vue.js': {
+    high: ['/admin', '/api'],
+    medium: ['/api/', '/js/', '/manifest.json'],
+    low: ['/.env', '/config.js', '/package.json'],
+  },
+  'Angular': {
+    high: ['/admin', '/api'],
+    medium: ['/api/', '/assets/', '/assets/config.json'],
+    low: ['/.env', '/main.js', '/package.json'],
+  },
+  // Apache HTTP Server is not Tomcat: the manager/WEB-INF paths belong only to
+  // the Tomcat entry. Keep the server-specific probes here instead.
+  'Apache': {
+    high: ['/admin', '/login'],
+    medium: ['/server-status', '/server-info', '/cgi-bin/'],
+    low: ['/.htaccess', '/.htpasswd', '/.env'],
+  },
 };
 
 // Aliases map fingerprint-tech's display names onto the TECH_PATHS keys.
@@ -799,7 +859,6 @@ export const TECH_ALIASES: Record<string, string> = {
   'microsoftiis': 'IIS',
   'aspnet': 'Microsoft ASP.NET',
   'microsoftaspnet': 'Microsoft ASP.NET',
-  'apache': 'Apache Tomcat',
   'apachetomcat': 'Apache Tomcat',
   'tomcat': 'Apache Tomcat',
   'typo3': 'TYPO3 CMS',

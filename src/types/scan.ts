@@ -10,6 +10,7 @@ export interface DetectedTechnology {
   confidence: number;
   evidence: TechEvidence[];
   category: 'cms' | 'framework' | 'server' | 'language' | 'hosting' | 'waf' | 'panel';
+  version?: string;
 }
 
 export interface TechFingerprint {

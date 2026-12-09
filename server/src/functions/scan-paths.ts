@@ -260,7 +260,13 @@ function detectLoginIndicators(html: string): {
 // Framework detection with evidence
 function detectFramework(html: string, headers: Record<string, string>): string[] {
   const hints: string[] = [];
-  const lowerHtml = html.toLowerCase();
+  // Weak framework hints must come from markup/runtime, not prose. A blog post
+  // that mentions "WordPress" or prints a Next.js snippet is not that stack.
+  const lowerHtml = html
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<(pre|code|textarea)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, ' ')
+    .replace(/>[^<]*</g, '><')
+    .toLowerCase();
 
   const poweredBy = headers['x-powered-by'] || '';
   if (poweredBy.includes('PHP')) hints.push('PHP');
@@ -270,13 +276,15 @@ function detectFramework(html: string, headers: Record<string, string>): string[
   const cookies = headers['set-cookie'] || '';
   if (cookies.includes('laravel_session')) hints.push('Laravel');
   if (cookies.includes('PHPSESSID')) hints.push('PHP');
-  if (cookies.includes('csrftoken') && cookies.includes('django')) hints.push('Django');
+  // Django's default CSRF cookie is `csrftoken`; it does not contain the word
+  // "django", so requiring both (as the old code did) never matched.
+  if (cookies.includes('csrftoken')) hints.push('Django');
   if (cookies.includes('wordpress_logged_in')) hints.push('WordPress');
 
-  if (lowerHtml.includes('wp-content') || lowerHtml.includes('wordpress')) hints.push('WordPress');
+  if (lowerHtml.includes('wp-content')) hints.push('WordPress');
   if (lowerHtml.includes('joomla')) hints.push('Joomla');
   if (lowerHtml.includes('drupal')) hints.push('Drupal');
-  if (lowerHtml.includes('laravel') || html.includes('csrf-token')) hints.push('Laravel');
+  if (lowerHtml.includes('laravel') || lowerHtml.includes('csrf-token')) hints.push('Laravel');
   if (lowerHtml.includes('django')) hints.push('Django');
   if (lowerHtml.includes('__next')) hints.push('Next.js');
   if (lowerHtml.includes('ng-app') || lowerHtml.includes('angular')) hints.push('Angular');

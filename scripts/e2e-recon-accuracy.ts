@@ -202,7 +202,82 @@ async function run() {
   check('E directory listing is a real finding', !!listing?.isValidAdmin && listing?.category === 'file', `valid=${listing?.isValidAdmin} category=${listing?.category} score=${listing?.confidenceScore}`);
   check('E SPA shell is not reported as admin', !spa?.isValidAdmin, `valid=${spa?.isValidAdmin} score=${spa?.confidenceScore} reason=${spa?.confidenceReason}`);
 
-  await Promise.all([aServer, bServer, cServer, dServer, eServer].map(s => new Promise<void>(r => s.close(() => r()))));
+  // ── Scenario F: documentation/code samples must not fingerprint ────────
+  // A real false-positive trap: a blog post or agency page that prints
+  // framework markup inside <pre>/<code> and names every CMS in prose.
+  const F = 5206;
+  const sampleHtml = html('How we migrate CMS platforms', `
+    <p>We migrate from WordPress, Joomla, Drupal, Magento and Shopify.
+    Our stack includes Next.js, Nuxt, Gatsby, Angular, Vue, SvelteKit and Remix.</p>
+    <pre><code>
+      &lt;link rel="stylesheet" href="/wp-content/themes/x/style.css"&gt;
+      &lt;script&gt;window.__NEXT_DATA__={}&lt;/script&gt;
+      &lt;div id="__next"&gt;&lt;/div&gt;
+      &lt;div data-v-abc123&gt;&lt;/div&gt;
+      &lt;div ng-version="17.0.0"&gt;&lt;/div&gt;
+      __nuxt __gatsby __sveltekit_ __remixContext
+    </code></pre>`);
+  const fServer = await listen(F, {
+    '/': (_q: any, s: any) => { s.writeHead(200, { 'content-type': 'text/html', server: 'nginx' }); s.end(sampleHtml); },
+  }, (_q, s) => { s.writeHead(404, { 'content-type': 'text/html' }); s.end('not found'); });
+
+  const fpF = await callJson(fingerprint, { domain: `127.0.0.1:${F}` });
+  const fTechs: string[] = fpF.fingerprint?.technologies || [];
+  check('F code samples do NOT detect CMS/frameworks', !fTechs.some(t => /wordpress|joomla|drupal|magento|shopify|next\.js|nuxt|gatsby|angular|vue|sveltekit|remix/i.test(t)), `techs=${fTechs.join(',') || 'none'}`);
+
+  // ── Scenario G: modern structural fingerprints ─────────────────────────
+  const G = 5207;
+  const gSvelte = await listen(G, {
+    '/': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'text/html' });
+      s.end(html('Svelte App', '<script>__sveltekit_1a2b={}</script><script src="/_app/immutable/entry/start.js"></script>'));
+    },
+  }, (_q, s) => { s.writeHead(404, { 'content-type': 'text/html' }); s.end('not found'); });
+  const gRemix = await listen(G + 1, {
+    '/': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'text/html' });
+      s.end(html('Remix App', '<script>window.__remixContext={}</script>'));
+    },
+  }, (_q, s) => { s.writeHead(404, { 'content-type': 'text/html' }); s.end('not found'); });
+  const gAstro = await listen(G + 2, {
+    '/': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'text/html' });
+      s.end(html('Astro App', '<astro-island uid="x"></astro-island><script src="/_astro/index.abc.js"></script>'));
+    },
+  }, (_q, s) => { s.writeHead(404, { 'content-type': 'text/html' }); s.end('not found'); });
+
+  const fpG = await callJson(fingerprint, { domain: `127.0.0.1:${G}` });
+  check('G SvelteKit detected from runtime marker', (fpG.fingerprint?.technologies || []).includes('SvelteKit'), `techs=${(fpG.fingerprint?.technologies || []).join(',')}`);
+  check('G SvelteKit adaptive wordlist adds framework paths', (fpG.adaptiveWordlist?.high || []).includes('/api'), `high=${(fpG.adaptiveWordlist?.high || []).length}`);
+  const fpG2 = await callJson(fingerprint, { domain: `127.0.0.1:${G + 1}` });
+  check('G Remix detected from runtime marker', (fpG2.fingerprint?.technologies || []).includes('Remix'), `techs=${(fpG2.fingerprint?.technologies || []).join(',')}`);
+  const fpG3 = await callJson(fingerprint, { domain: `127.0.0.1:${G + 2}` });
+  check('G Astro detected from runtime marker', (fpG3.fingerprint?.technologies || []).includes('Astro'), `techs=${(fpG3.fingerprint?.technologies || []).join(',')}`);
+
+  // ── Scenario H: version extraction + cookie anchoring ──────────────────
+  const H = 5211;
+  const hServer = await listen(H, {
+    '/': (_q: any, s: any) => {
+      s.writeHead(200, {
+        'content-type': 'text/html',
+        // A benign cookie whose name contains "tin" must not trigger the F5
+        // BigIP cookie signature, and the Domain/Path attributes must not be
+        // read as cookie names (they used to match the Wix "Domain" signature).
+        'set-cookie': 'marketing=1; Path=/; Domain=.example.com; HttpOnly; SameSite=Lax',
+      });
+      s.end(`<!doctype html><html><head><meta name="generator" content="WordPress 6.4.2">
+        <link rel="stylesheet" href="/wp-content/themes/x/style.css"></head><body>Hi</body></html>`);
+    },
+  }, (_q, s) => { s.writeHead(404, { 'content-type': 'text/html' }); s.end('not found'); });
+
+  const fpH = await callJson(fingerprint, { domain: `127.0.0.1:${H}` });
+  const hStack = fpH.fingerprint?.detectedStack || [];
+  const wp = hStack.find((t: any) => t.name === 'WordPress');
+  check('H WordPress version extracted from generator', wp?.version === '6.4.2', `version=${wp?.version}`);
+  check('H benign "marketing" cookie does not detect F5', !hStack.some((t: any) => /f5|bigip/i.test(t.name)), `stack=${hStack.map((t: any) => t.name).join(',')}`);
+  check('H cookie attributes are not treated as cookie names', !hStack.some((t: any) => /wix|squarespace/i.test(t.name)), `stack=${hStack.map((t: any) => t.name).join(',')}`);
+
+  await Promise.all([aServer, bServer, cServer, dServer, eServer, fServer, gSvelte, gRemix, gAstro, hServer].map(s => new Promise<void>(r => s.close(() => r()))));
 
   const passed = results.filter(r => r.pass).length;
   console.log(`\n${passed}/${results.length} checks passed`);

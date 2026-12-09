@@ -214,9 +214,9 @@ export async function runCMSScanner(target: Target, log: LogFn, opt: Record<stri
     for (const tech of stack) {
       const evidence = tech.evidence?.[0]?.detail || tech.evidence?.[0]?.signal || 'evidence recorded';
       if (tech.confidence >= 70) {
-        log(`[INFO] Detected ${tech.name} (${tech.confidence}% confidence, ${tech.category}) via ${evidence}`);
+        log(`[INFO] Detected ${tech.name}${tech.version ? ` ${tech.version}` : ''} (${tech.confidence}% confidence, ${tech.category}) via ${evidence}`);
       } else {
-        log(`[INFO] Possible ${tech.name} (${tech.confidence}% confidence) via ${evidence}`);
+        log(`[INFO] Possible ${tech.name}${tech.version ? ` ${tech.version}` : ''} (${tech.confidence}% confidence) via ${evidence}`);
       }
     }
   }

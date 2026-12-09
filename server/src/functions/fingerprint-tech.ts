@@ -19,6 +19,8 @@ export interface DetectedTechnology {
   confidence: number;
   evidence: TechEvidence[];
   category: 'cms' | 'framework' | 'server' | 'language' | 'hosting' | 'waf' | 'panel';
+  /** Version string when the fingerprint exposes one (never invented). */
+  version?: string;
 }
 
 export interface TechFingerprint {
@@ -36,7 +38,118 @@ export interface TechFingerprint {
 }
 
 // ============================================================
-// SIGNATURE LAYER — Wappalyzer-derived fingerprints
+// STRUCTURAL vs TEXT — keeping prose out of fingerprinting
+// ============================================================
+// A marketing page that says "we build WordPress and Next.js sites" is not a
+// WordPress/Next.js site. CDN-hosted blog posts that print code samples are an
+// even worse trap: they contain literal `wp-content`, `__next` and `data-v-`
+// strings inside <pre>/<code> blocks. The Wappalyzer patterns (and our own
+// hand-written rules) match raw HTML source, so matching them against the whole
+// document produces those false positives.
+//
+// `structuralMarkup()` keeps what a browser *executes or applies* — tag
+// attributes, <script>/<style> bodies — and drops human-readable text nodes and
+// documentation blocks. A weak signal must be structural to count; a header,
+// cookie or generator meta tag remains a strong signal because page content
+// cannot fabricate it.
+function structuralMarkup(html: string): string {
+  if (!html) return '';
+  let source = html
+    // Comments frequently contain quoted examples, not live markup.
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    // <pre>/<code> are documentation samples in the overwhelming majority of
+    // pages. Removing them avoids code-snippet false positives.
+    .replace(/<(pre|code|textarea)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, ' ');
+
+  // Keep inline script/style bodies: framework runtime markers live there and
+  // are executable, not prose.
+  const executable: string[] = [];
+  source = source.replace(/<(script|style)\b([^>]*)>([\s\S]*?)<\/\1\s*>/gi, (_match, tag, attrs, body) => {
+    if (body && String(body).trim()) executable.push(String(body));
+    return `<${tag}${attrs}></${tag}>`;
+  });
+
+  // Drop text nodes, keep tags and their attributes.
+  const tags = source.replace(/>[^<]*</g, '><');
+  return `${tags}\n${executable.join('\n')}`;
+}
+
+// Cookie patterns are regex fragments in the Wappalyzer dataset, so most need
+// unanchored matching. The exception is a very short plain name: testing `TIN`
+// (an F5 cookie) as a regex matches unrelated names such as `marketing` and
+// `visiting`. Those short tokens are matched exactly instead.
+function cookieNameMatches(pattern: string, name: string): boolean {
+  if (/^[A-Za-z0-9]+$/.test(pattern) && pattern.length <= 4) {
+    return name.toLowerCase() === pattern.toLowerCase();
+  }
+  try {
+    return new RegExp(pattern, 'i').test(name);
+  } catch {
+    return false;
+  }
+}
+
+// Version extraction is deliberately conservative: only values that a server
+// actually exposes (generator meta, Server / X-Powered-By / product headers).
+// If nothing is exposed, no version is reported.
+const VERSION_PATTERNS: Record<string, RegExp[]> = {
+  'WordPress': [/WordPress\s+([\d]+(?:\.[\d]+)*)/i, /wp-includes[^"']*[?&]ver=([\d.]+)/i],
+  'Joomla': [/(?:Joomla!?|Joomla)\s*([\d]+(?:\.[\d]+)*)/i],
+  'Drupal': [/Drupal\s+([\d]+(?:\.[\d]+)*)/i],
+  'TYPO3 CMS': [/TYPO3\s+(?:CMS\s+)?([\d]+(?:\.[\d]+)*)/i],
+  'PrestaShop': [/PrestaShop\s*([\d]+(?:\.[\d]+)*)/i],
+  'Astro': [/Astro\s+v?([\d]+(?:\.[\d]+)*)/i],
+  'Gatsby': [/Gatsby\s*([\d]+(?:\.[\d]+)*)/i],
+  'Next.js': [/Next\.js\s*([\d]+(?:\.[\d]+)*)/i],
+  'Nuxt.js': [/Nuxt\s*([\d]+(?:\.[\d]+)*)/i],
+  'Strapi': [/Strapi\s*([\d]+(?:\.[\d]+)*)/i],
+  'Vue.js': [/Vue(?:\.js)?\s*v?([\d]+(?:\.[\d]+)*)/i, /vue[.-]([\d.]+)(?:\.min)?\.js/i],
+  'React': [/React\s*([\d]+(?:\.[\d]+)*)/i, /react@([\d.]+)/i],
+  'Angular': [/Angular(?:JS)?\s*([\d]+(?:\.[\d]+)*)/i],
+  'PHP': [/PHP\/([\d]+(?:\.[\d]+)*)/i],
+  'ASP.NET': [/ASP\.NET\s*([\d]+(?:\.[\d]+)*)/i],
+  'Microsoft IIS': [/Microsoft-IIS\/([\d.]+)/i],
+  'Nginx': [/nginx\/([\d.]+)/i],
+  'Apache': [/Apache\/([\d.]+)/i],
+  'LiteSpeed': [/LiteSpeed\/([\d.]+)/i],
+  'Caddy': [/Caddy\/([\d.]+)/i],
+  'Tomcat': [/Tomcat\/([\d.]+)/i],
+  'OpenResty': [/openresty\/([\d.]+)/i],
+  'Kong': [/kong\/([\d.]+)/i],
+  'Envoy': [/envoy\/([\d.]+)/i],
+  'HAProxy': [/HAProxy\/([\d.]+)/i],
+};
+
+function assignVersions(
+  detectedStack: DetectedTechnology[],
+  html: string,
+  headers: Record<string, string>,
+  cookieText: string,
+): void {
+  const headerBlob = Object.entries(headers)
+    .map(([key, value]) => `${key}: ${value}`)
+    .join('\n');
+  const source = `${headerBlob}\n${cookieText}\n${html}`;
+
+  for (const tech of detectedStack) {
+    const patterns = VERSION_PATTERNS[tech.name];
+    if (!patterns) continue;
+    for (const pattern of patterns) {
+      const match = source.match(pattern);
+      if (match?.[1]) {
+        tech.version = match[1].replace(/^v/i, '');
+        tech.evidence.push({
+          signal: 'Version banner',
+          source: headerBlob.match(pattern) ? 'header' : 'html',
+          detail: `${tech.name} ${tech.version}`,
+        });
+        break;
+      }
+    }
+  }
+}
+
+// ============================================================
 // ============================================================
 // The hand-written rules below only cover the most common stacks. This layer
 // adds the long tail using real fingerprints (headers, cookies, generator meta
@@ -50,6 +163,7 @@ export interface TechFingerprint {
 // single strong signal is enough.
 function applySignatureLayer(
   html: string,
+  structural: string,
   headers: Record<string, string>,
   cookies: string,
   detectedStack: DetectedTechnology[]
@@ -60,11 +174,23 @@ function applySignatureLayer(
   for (const [k, v] of Object.entries(headers)) headerValues[k.toLowerCase()] = String(v);
 
   // Cookie names (Wappalyzer cookie patterns are regexes, not literal names).
+  // Set-Cookie attributes (`Domain`, `Path`, `Expires`, ...) are not cookie
+  // names; treating them as names made every site that scopes a cookie to a
+  // domain look like Wix (whose signature is the cookie name "Domain").
+  const COOKIE_ATTRIBUTES = new Set([
+    'domain', 'path', 'expires', 'max-age', 'secure', 'httponly', 'samesite',
+    'priority', 'partitioned', 'version', 'comment', 'commenturl', 'discard',
+    'port', 'samesite', 'partitioned',
+  ]);
   const cookieNames: string[] = [];
   const rawCookie = `${cookies || ''}; ${headerValues['set-cookie'] || ''}`;
   for (const part of rawCookie.split(/[;,]/)) {
-    const name = part.split('=')[0]?.trim();
-    if (name && name.length < 80) cookieNames.push(name);
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const name = part.slice(0, eq).trim();
+    if (!name || name.length >= 80) continue;
+    if (COOKIE_ATTRIBUTES.has(name.toLowerCase())) continue;
+    if (!cookieNames.includes(name)) cookieNames.push(name);
   }
 
   // Meta tags: <meta name="generator" content="WordPress 6.4">.
@@ -107,7 +233,7 @@ function applySignatureLayer(
     }
 
     for (const pattern of sig.cookies || []) {
-      const found = cookieNames.find(name => safeTest(pattern, name));
+      const found = cookieNames.find(name => cookieNameMatches(pattern, name));
       if (found) {
         strong++;
         evidence.push({ signal: 'Cookie', source: 'cookie', detail: `Cookie "${found}" matches /${pattern}/` });
@@ -124,14 +250,14 @@ function applySignatureLayer(
     }
 
     for (const pattern of sig.html || []) {
-      if (safeTest(pattern, html)) {
+      if (safeTest(pattern, structural)) {
         weak++;
         evidence.push({ signal: 'HTML structure', source: 'html', detail: `matched /${pattern.slice(0, 90)}/` });
       }
     }
 
     for (const pattern of sig.scripts || []) {
-      if (safeTest(pattern, html)) {
+      if (safeTest(pattern, structural)) {
         weak++;
         evidence.push({ signal: 'Script reference', source: 'js', detail: `matched /${pattern.slice(0, 90)}/` });
       }
@@ -162,7 +288,13 @@ function applySignatureLayer(
 // Each detection must have evidence trail and confidence %
 // ============================================================
 export function detectTechnologies(html: string, headers: Record<string, string>, cookies: string): TechFingerprint {
-  const lowerHtml = html.toLowerCase();
+  const structural = structuralMarkup(html);
+  const structuralLower = structural.toLowerCase();
+  const rawLower = html.toLowerCase();
+  // Legacy alias: every remaining `lowerHtml` check in this function is a
+  // structural signal, so point it at the text-free markup instead of the raw
+  // document. This is what keeps prose and code samples out of detection.
+  const lowerHtml = structuralLower;
   const detectedStack: DetectedTechnology[] = [];
   let server: string | null = null;
   let backend: string | null = null;
@@ -258,50 +390,51 @@ export function detectTechnologies(html: string, headers: Record<string, string>
 
   // WordPress
   const wpSignals: TechEvidence[] = [];
-  if (lowerHtml.includes('wp-content')) wpSignals.push({ signal: 'wp-content directory', source: 'html', detail: 'References to /wp-content/ in HTML' });
-  if (lowerHtml.includes('wp-includes')) wpSignals.push({ signal: 'wp-includes directory', source: 'html', detail: 'References to /wp-includes/ in HTML' });
-  if (lowerHtml.includes('wordpress')) wpSignals.push({ signal: 'WordPress keyword', source: 'html', detail: 'WordPress mentioned in HTML' });
-  if (cookies.includes('wordpress')) wpSignals.push({ signal: 'WordPress cookie', source: 'cookie', detail: 'WordPress session cookie' });
-  if (headers['x-pingback']) wpSignals.push({ signal: 'X-Pingback header', source: 'header', detail: 'WordPress pingback endpoint' });
-  if (lowerHtml.includes('wp-json')) wpSignals.push({ signal: 'WP-JSON API', source: 'html', detail: 'WordPress REST API endpoint' });
-  if (html.includes('name="generator" content="WordPress')) wpSignals.push({ signal: 'Meta generator', source: 'html', detail: 'WordPress generator meta tag' });
+  let wpStrong = 0;
+  if (structuralLower.includes('wp-content')) wpSignals.push({ signal: 'wp-content directory', source: 'html', detail: 'References to /wp-content/ in markup' });
+  if (structuralLower.includes('wp-includes')) wpSignals.push({ signal: 'wp-includes directory', source: 'html', detail: 'References to /wp-includes/ in markup' });
+  if (structuralLower.includes('wp-json')) wpSignals.push({ signal: 'WP-JSON API', source: 'html', detail: 'WordPress REST API endpoint' });
+  if (cookies.includes('wordpress')) { wpSignals.push({ signal: 'WordPress cookie', source: 'cookie', detail: 'WordPress session cookie' }); wpStrong++; }
+  if (headers['x-pingback']) { wpSignals.push({ signal: 'X-Pingback header', source: 'header', detail: 'WordPress pingback endpoint' }); wpStrong++; }
+  if (structuralLower.includes('name="generator" content="wordpress')) { wpSignals.push({ signal: 'Meta generator', source: 'html', detail: 'WordPress generator meta tag' }); wpStrong++; }
 
-  if (wpSignals.length >= 2) {
+  if (wpStrong >= 1 || wpSignals.length >= 2) {
     cms = 'WordPress';
     detectedStack.push({
-      name: 'WordPress', confidence: Math.min(98, 50 + wpSignals.length * 12), category: 'cms', evidence: wpSignals,
+      name: 'WordPress', confidence: Math.min(98, 55 + wpStrong * 22 + Math.min(wpSignals.length, 4) * 4), category: 'cms', evidence: wpSignals,
     });
     recommendedPaths.push('/wp-admin', '/wp-login.php', '/wp-config.php.bak', '/wp-config.php.old', '/wp-content/debug.log', '/.wp-config.php.swp', '/xmlrpc.php');
   }
 
   // Joomla
   const joomlaSignals: TechEvidence[] = [];
-  if (lowerHtml.includes('/media/jui/')) joomlaSignals.push({ signal: 'JUI media path', source: 'html', detail: '/media/jui/ directory reference' });
-  if (lowerHtml.includes('joomla')) joomlaSignals.push({ signal: 'Joomla keyword', source: 'html', detail: 'Joomla mentioned in HTML' });
-  if (html.includes('Joomla!')) joomlaSignals.push({ signal: 'Joomla! brand', source: 'html', detail: 'Joomla! brand name in source' });
-  if (lowerHtml.includes('/administrator/')) joomlaSignals.push({ signal: 'Administrator path', source: 'html', detail: 'Joomla /administrator/ path' });
-  if (html.includes('name="generator" content="Joomla')) joomlaSignals.push({ signal: 'Meta generator', source: 'html', detail: 'Joomla generator meta tag' });
+  let joomlaStrong = 0;
+  if (structuralLower.includes('/media/jui/')) joomlaSignals.push({ signal: 'JUI media path', source: 'html', detail: '/media/jui/ directory reference' });
+  if (structuralLower.includes('/administrator/')) joomlaSignals.push({ signal: 'Administrator path', source: 'html', detail: 'Joomla /administrator/ path' });
+  if (structuralLower.includes('name="generator" content="joomla')) { joomlaSignals.push({ signal: 'Meta generator', source: 'html', detail: 'Joomla generator meta tag' }); joomlaStrong++; }
+  if (headers['x-content-encoded-by']?.toLowerCase().includes('joomla')) { joomlaSignals.push({ signal: 'X-Content-Encoded-By header', source: 'header', detail: 'Joomla encoding header' }); joomlaStrong++; }
 
-  if (joomlaSignals.length >= 2) {
+  if (joomlaStrong >= 1 || joomlaSignals.length >= 2) {
     cms = cms || 'Joomla';
     detectedStack.push({
-      name: 'Joomla', confidence: Math.min(95, 50 + joomlaSignals.length * 12), category: 'cms', evidence: joomlaSignals,
+      name: 'Joomla', confidence: Math.min(95, 55 + joomlaStrong * 22 + Math.min(joomlaSignals.length, 4) * 4), category: 'cms', evidence: joomlaSignals,
     });
     recommendedPaths.push('/administrator', '/administrator/index.php', '/configuration.php.bak', '/htaccess.txt');
   }
 
   // Drupal
   const drupalSignals: TechEvidence[] = [];
-  if (lowerHtml.includes('drupal')) drupalSignals.push({ signal: 'Drupal keyword', source: 'html', detail: 'Drupal mentioned in HTML' });
-  if (lowerHtml.includes('/sites/default/')) drupalSignals.push({ signal: 'Sites/default path', source: 'html', detail: 'Drupal /sites/default/ directory' });
-  if (lowerHtml.includes('/misc/drupal.js')) drupalSignals.push({ signal: 'Drupal.js', source: 'html', detail: 'Drupal core JavaScript file' });
-  if (headers['x-drupal-cache']) drupalSignals.push({ signal: 'X-Drupal-Cache header', source: 'header', detail: 'Drupal cache header' });
-  if (headers['x-generator']?.includes('Drupal')) drupalSignals.push({ signal: 'X-Generator header', source: 'header', detail: 'Drupal generator header' });
+  let drupalStrong = 0;
+  if (structuralLower.includes('/sites/default/')) drupalSignals.push({ signal: 'Sites/default path', source: 'html', detail: 'Drupal /sites/default/ directory' });
+  if (structuralLower.includes('/misc/drupal.js')) drupalSignals.push({ signal: 'Drupal.js', source: 'html', detail: 'Drupal core JavaScript file' });
+  if (structuralLower.includes('name="generator" content="drupal')) { drupalSignals.push({ signal: 'Meta generator', source: 'html', detail: 'Drupal generator meta tag' }); drupalStrong++; }
+  if (headers['x-drupal-cache']) { drupalSignals.push({ signal: 'X-Drupal-Cache header', source: 'header', detail: 'Drupal cache header' }); drupalStrong++; }
+  if (headers['x-generator']?.toLowerCase().includes('drupal')) { drupalSignals.push({ signal: 'X-Generator header', source: 'header', detail: 'Drupal generator header' }); drupalStrong++; }
 
-  if (drupalSignals.length >= 2) {
+  if (drupalStrong >= 1 || drupalSignals.length >= 2) {
     cms = cms || 'Drupal';
     detectedStack.push({
-      name: 'Drupal', confidence: Math.min(95, 50 + drupalSignals.length * 12), category: 'cms', evidence: drupalSignals,
+      name: 'Drupal', confidence: Math.min(95, 55 + drupalStrong * 22 + Math.min(drupalSignals.length, 4) * 4), category: 'cms', evidence: drupalSignals,
     });
     recommendedPaths.push('/admin', '/user/login', '/sites/default/settings.php.bak', '/CHANGELOG.txt');
   }
@@ -311,14 +444,14 @@ export function detectTechnologies(html: string, headers: Record<string, string>
   // Magento-specific structural signal.
   const magentoStrong: TechEvidence[] = [];
   const magentoWeak: TechEvidence[] = [];
-  if (/\/mage\//.test(lowerHtml) || lowerHtml.includes('/skin/frontend/') || lowerHtml.includes('magento_')) {
+  if (/\/mage\//.test(structuralLower) || structuralLower.includes('/skin/frontend/') || structuralLower.includes('magento_')) {
     magentoStrong.push({ signal: 'Magento asset paths', source: 'html', detail: 'Magento /mage/ or /skin/frontend/ asset paths' });
   }
   if (cookies.includes('magento')) {
     magentoStrong.push({ signal: 'Magento cookie', source: 'cookie', detail: 'Magento session cookie' });
   }
   if (headers['x-magento-vary']) magentoStrong.push({ signal: 'X-Magento-Vary header', source: 'header', detail: 'Magento vary header' });
-  if (lowerHtml.includes('magento')) magentoWeak.push({ signal: 'Magento keyword', source: 'html', detail: 'Magento mentioned in HTML' });
+  if (structuralLower.includes('magento')) magentoWeak.push({ signal: 'Magento markup reference', source: 'html', detail: 'Magento referenced in markup/scripts' });
 
   if (magentoStrong.length >= 1 || magentoWeak.length >= 2) {
     cms = cms || 'Magento';
@@ -333,13 +466,13 @@ export function detectTechnologies(html: string, headers: Record<string, string>
   // store. Require the storefront CDN, stage header, or theme markup.
   const shopifyStrong: TechEvidence[] = [];
   const shopifyWeak: TechEvidence[] = [];
-  if (lowerHtml.includes('cdn.shopify.com') || lowerHtml.includes('myshopify.com') || lowerHtml.includes('shopify-section') || lowerHtml.includes('shopify-payment')) {
+  if (structuralLower.includes('cdn.shopify.com') || structuralLower.includes('myshopify.com') || structuralLower.includes('shopify-section') || structuralLower.includes('shopify-payment')) {
     shopifyStrong.push({ signal: 'Shopify storefront assets', source: 'html', detail: 'cdn.shopify.com / Shopify theme markup' });
   }
   if (headers['x-shopify-stage'] || headers['x-shopid']) {
     shopifyStrong.push({ signal: 'Shopify headers', source: 'header', detail: 'X-Shopify-Stage / X-ShopId header' });
   }
-  if (lowerHtml.includes('shopify')) shopifyWeak.push({ signal: 'Shopify keyword', source: 'html', detail: 'Shopify mentioned in HTML' });
+  if (structuralLower.includes('shopify')) shopifyWeak.push({ signal: 'Shopify markup reference', source: 'html', detail: 'Shopify referenced in markup/scripts' });
 
   if (shopifyStrong.length >= 1 || shopifyWeak.length >= 2) {
     cms = cms || 'Shopify';
@@ -358,8 +491,8 @@ export function detectTechnologies(html: string, headers: Record<string, string>
   const laravelWeak: TechEvidence[] = [];
   if (cookies.includes('laravel_session')) laravelStrong.push({ signal: 'Laravel session cookie', source: 'cookie', detail: 'laravel_session cookie detected' });
   if (cookies.includes('XSRF-TOKEN')) laravelStrong.push({ signal: 'XSRF-TOKEN cookie', source: 'cookie', detail: 'Laravel XSRF protection cookie' });
-  if (html.includes('name="csrf-token"') || html.includes("name='csrf-token'")) laravelStrong.push({ signal: 'CSRF token meta', source: 'html', detail: 'Laravel csrf-token meta tag' });
-  if (lowerHtml.includes('laravel')) laravelWeak.push({ signal: 'Laravel keyword', source: 'html', detail: 'Laravel mentioned in HTML' });
+  if (structuralLower.includes('name="csrf-token"') || structuralLower.includes("name='csrf-token'")) laravelStrong.push({ signal: 'CSRF token meta', source: 'html', detail: 'Laravel csrf-token meta tag' });
+  if (structuralLower.includes('laravel')) laravelWeak.push({ signal: 'Laravel markup reference', source: 'html', detail: 'Laravel referenced in markup/scripts' });
 
   if (laravelStrong.length >= 1 && (laravelWeak.length >= 1 || laravelStrong.length >= 2 || cookies.includes('laravel_session'))) {
     framework = framework || 'Laravel';
@@ -375,8 +508,8 @@ export function detectTechnologies(html: string, headers: Record<string, string>
   const djangoWeak: TechEvidence[] = [];
   if (cookies.includes('csrftoken')) djangoStrong.push({ signal: 'Django CSRF cookie', source: 'cookie', detail: 'csrftoken cookie (Django default)' });
   if (lowerHtml.includes('__admin_media_prefix__')) djangoStrong.push({ signal: 'Admin media prefix', source: 'html', detail: 'Django admin media prefix JS global' });
-  if (lowerHtml.includes('csrfmiddlewaretoken')) djangoStrong.push({ signal: 'CSRF middleware token', source: 'html', detail: 'csrfmiddlewaretoken form field' });
-  if (lowerHtml.includes('django')) djangoWeak.push({ signal: 'Django keyword', source: 'html', detail: 'Django mentioned in HTML' });
+  if (structuralLower.includes('csrfmiddlewaretoken')) djangoStrong.push({ signal: 'CSRF middleware token', source: 'html', detail: 'csrfmiddlewaretoken form field' });
+  if (structuralLower.includes('django')) djangoWeak.push({ signal: 'Django markup reference', source: 'html', detail: 'Django referenced in markup/scripts' });
 
   if (djangoStrong.length >= 1 || djangoWeak.length >= 2) {
     framework = framework || 'Django';
@@ -390,7 +523,7 @@ export function detectTechnologies(html: string, headers: Record<string, string>
   // application-context header, the Whitelabel error page, or a Spring class.
   const springStrong: TechEvidence[] = [];
   if (headers['x-application-context']) springStrong.push({ signal: 'X-Application-Context header', source: 'header', detail: 'Spring Boot application context header' });
-  if (lowerHtml.includes('whitelabel error page') || lowerHtml.includes('org.springframework')) {
+  if (structuralLower.includes('whitelabel error page') || structuralLower.includes('org.springframework') || rawLower.includes('whitelabel error page')) {
     springStrong.push({ signal: 'Spring Boot error page', source: 'html', detail: 'Whitelabel error page / Spring class reference' });
   }
   if (springStrong.length >= 1) {
@@ -403,8 +536,8 @@ export function detectTechnologies(html: string, headers: Record<string, string>
 
   // Ruby on Rails
   const railsSignals: TechEvidence[] = [];
-  if (html.includes('csrf-param')) railsSignals.push({ signal: 'CSRF param meta', source: 'html', detail: 'Rails CSRF param meta tag' });
-  if (cookies.includes('_session') && lowerHtml.includes('rails')) railsSignals.push({ signal: 'Rails session cookie', source: 'cookie', detail: 'Rails session cookie pattern' });
+  if (structuralLower.includes('csrf-param')) railsSignals.push({ signal: 'CSRF param meta', source: 'html', detail: 'Rails CSRF param meta tag' });
+  if (cookies.includes('_session') && structuralLower.includes('rails')) railsSignals.push({ signal: 'Rails session cookie', source: 'cookie', detail: 'Rails session cookie pattern' });
 
   if (railsSignals.length >= 1) {
     framework = framework || 'Ruby on Rails';
@@ -416,8 +549,8 @@ export function detectTechnologies(html: string, headers: Record<string, string>
 
   // Next.js
   const nextSignals: TechEvidence[] = [];
-  if (lowerHtml.includes('__next')) nextSignals.push({ signal: '__NEXT_DATA__', source: 'html', detail: 'Next.js data payload in HTML' });
-  if (lowerHtml.includes('_next/static')) nextSignals.push({ signal: '_next/static path', source: 'html', detail: 'Next.js static assets path' });
+  if (structuralLower.includes('__next')) nextSignals.push({ signal: '__NEXT_DATA__', source: 'html', detail: 'Next.js data payload in markup/scripts' });
+  if (structuralLower.includes('_next/static')) nextSignals.push({ signal: '_next/static path', source: 'html', detail: 'Next.js static assets path' });
 
   if (nextSignals.length >= 1) {
     framework = framework || 'Next.js';
@@ -427,21 +560,23 @@ export function detectTechnologies(html: string, headers: Record<string, string>
     recommendedPaths.push('/admin', '/api/admin', '/_next/');
   }
 
-  // ── ADMIN PANELS ──
-  if (html.includes('cPanel') || html.includes('cpanel')) {
+  // cPanel — a page that merely mentions cPanel is a marketing/hosting page,
+  // not a control panel. Require a structural reference (form action, script
+  // path, link) before reporting the panel.
+  if (structuralLower.includes('cpanel')) {
     adminFramework = 'cPanel';
     detectedStack.push({
-      name: 'cPanel', confidence: 90, category: 'panel',
-      evidence: [{ signal: 'cPanel keyword', source: 'html', detail: 'cPanel control panel detected' }],
+      name: 'cPanel', confidence: 80, category: 'panel',
+      evidence: [{ signal: 'cPanel markup', source: 'html', detail: 'cPanel reference in markup/scripts' }],
     });
     recommendedPaths.push('/cpanel', '/whm', ':2083', ':2082');
   }
 
-  if (html.includes('Plesk') || html.includes('plesk')) {
+  if (structuralLower.includes('plesk')) {
     adminFramework = adminFramework || 'Plesk';
     detectedStack.push({
-      name: 'Plesk', confidence: 85, category: 'panel',
-      evidence: [{ signal: 'Plesk keyword', source: 'html', detail: 'Plesk control panel detected' }],
+      name: 'Plesk', confidence: 78, category: 'panel',
+      evidence: [{ signal: 'Plesk markup', source: 'html', detail: 'Plesk reference in markup/scripts' }],
     });
     recommendedPaths.push(':8443', '/plesk');
   }
@@ -611,8 +746,78 @@ export function detectTechnologies(html: string, headers: Record<string, string>
     }
   }
 
+  // ── MODERN FRAMEWORKS / EDGE RUNTIMES (2024+) ──
+  // These markers are structural runtime identifiers, not brand words. They are
+  // kept here (rather than only in the Wappalyzer dump) because the dump is
+  // incomplete for newer frameworks and because runtime markers are the most
+  // reliable signal a client-rendered app exposes.
+  const hasMarker = (...markers: string[]) => markers.some(marker => structuralLower.includes(marker));
+
+  if (hasMarker('__sveltekit_', '/_app/immutable/', 'data-sveltekit')) {
+    const confidence = hasMarker('__sveltekit_', '/_app/immutable/') ? 90 : 78;
+    framework = framework || 'SvelteKit';
+    detectedStack.push({ name: 'SvelteKit', confidence, category: 'framework', evidence: [{ signal: 'SvelteKit runtime', source: 'js', detail: '__sveltekit_ / _app/immutable/ marker' }] });
+    recommendedPaths.push('/admin', '/api', '/_app/');
+  }
+
+  if (hasMarker('__remixcontext', '__remixmanifest', 'data-remix')) {
+    framework = framework || 'Remix';
+    detectedStack.push({ name: 'Remix', confidence: 88, category: 'framework', evidence: [{ signal: 'Remix runtime', source: 'js', detail: '__remixContext / __remixManifest marker' }] });
+    recommendedPaths.push('/admin', '/api', '/__manifest');
+  }
+
+  if (hasMarker('astro-island', '/_astro/', 'data-astro-cid', 'astro-island')) {
+    framework = framework || 'Astro';
+    detectedStack.push({ name: 'Astro', confidence: 88, category: 'framework', evidence: [{ signal: 'Astro runtime', source: 'html', detail: 'astro-island / _astro/ marker' }] });
+  }
+
+  if (hasMarker('q:container', 'q:version', '/_qwik/', 'qwik/json')) {
+    framework = framework || 'Qwik';
+    detectedStack.push({ name: 'Qwik', confidence: 86, category: 'framework', evidence: [{ signal: 'Qwik runtime', source: 'html', detail: 'q:container / _qwik/ marker' }] });
+  }
+
+  if (hasMarker('data-hk=') && hasMarker('solid-js', '_$hy')) {
+    framework = framework || 'SolidJS';
+    detectedStack.push({ name: 'SolidJS', confidence: 82, category: 'framework', evidence: [{ signal: 'SolidJS runtime', source: 'html', detail: 'data-hk + solid-js runtime markers' }] });
+  }
+
+  if (hasMarker('ember-view', 'data-ember-action', 'ember-cli')) {
+    framework = framework || 'Ember.js';
+    detectedStack.push({ name: 'Ember.js', confidence: 85, category: 'framework', evidence: [{ signal: 'Ember runtime', source: 'html', detail: 'ember-view / ember-cli marker' }] });
+  }
+
+  if (hasMarker('__redwood__', 'redwood-app')) {
+    framework = framework || 'RedwoodJS';
+    detectedStack.push({ name: 'RedwoodJS', confidence: 84, category: 'framework', evidence: [{ signal: 'Redwood runtime', source: 'html', detail: '__REDWOOD__ marker' }] });
+  }
+
+  // Runtime headers for non-Nginx/Apache origin servers and service meshes.
+  const addServerish = (name: string, category: 'server' | 'hosting' | 'framework', pattern: RegExp, detail: string) => {
+    const serverValue = headers['server'] || '';
+    const headerHit = Object.entries(headers).some(([key, value]) => pattern.test(`${key}: ${value}`));
+    if (!headerHit && !pattern.test(`server: ${serverValue}`)) return;
+    if (detectedStack.some(tech => tech.name === name)) return;
+    detectedStack.push({ name, confidence: 90, category, evidence: [{ signal: `${name} headers`, source: 'header', detail }] });
+    if (category === 'server' && !server) server = name;
+  };
+
+  addServerish('OpenResty', 'server', /openresty/i, 'OpenResty server header');
+  addServerish('Envoy', 'server', /x-envoy-|server:\s*envoy/i, 'Envoy proxy headers');
+  addServerish('Kong', 'server', /x-kong-|server:\s*kong/i, 'Kong gateway headers');
+  addServerish('HAProxy', 'server', /server:\s*haproxy/i, 'HAProxy server header');
+  addServerish('Traefik', 'server', /server:\s*traefik/i, 'Traefik server header');
+  addServerish('Bun', 'server', /server:\s*bun\/|x-bun-/i, 'Bun runtime server header');
+  addServerish('Deno', 'server', /server:\s*deno\/|x-deno-/i, 'Deno runtime server header');
+  addServerish('Fly.io', 'hosting', /fly-request-id|server:\s*fly\//i, 'Fly.io edge headers');
+  addServerish('Hono', 'framework', /x-powered-by:\s*hono|server:\s*hono/i, 'Hono runtime header');
+
+  if (headers['x-vercel-cache'] && !detectedStack.some(tech => tech.name === 'Vercel')) {
+    detectedStack.push({ name: 'Vercel', confidence: 92, category: 'hosting', evidence: [{ signal: 'x-vercel-cache', source: 'header', detail: 'Vercel edge cache header' }] });
+  }
+
   // ── SIGNATURE LAYER (long-tail technologies) ──
-  applySignatureLayer(html, headers, cookies, detectedStack);
+  applySignatureLayer(html, structural, headers, cookies, detectedStack);
+  assignVersions(detectedStack, structural, headers, cookies);
 
   // Fill in primary labels from the signature layer when the hand-written
   // rules found nothing. This keeps the UI's Server/Backend/CMS fields honest
