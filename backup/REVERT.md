@@ -420,7 +420,8 @@ unrelated to these commits and stay untouched.)
 | --- | --- |
 | Baseline | `8bd45eb` — *fix(recon,bypass): version extraction, JS mining, middleware bypass, WAF attribution* |
 | Improvement commit | `45ddc2f` — *fix(advanced): precise CAPTCHA attribution, cache and logger evidence* |
-| Verification harness | `scripts/e2e-advanced-engine.ts` (49 checks) |
+| CMS/GraphQL commit | `0dfb0a6` — *fix(advanced): require structural proof for CMS and GraphQL findings* |
+| Verification harness | `scripts/e2e-advanced-engine.ts` (50 checks) |
 
 What this change set fixes:
 
@@ -439,11 +440,15 @@ What this change set fixes:
   reported once.
 - **Source maps are found on `.mjs` too**, and both the root and target pages
   are inspected.
+- **CMS/GraphQL findings need structural proof.** The WordPress user API must
+  return the id/slug/name JSON shape, wp-config backups pass the soft-404
+  baseline first, and GraphQL introspection needs a `data` envelope with
+  `queryType`, so an error page that echoes `__schema` is not reported.
 
 To revert **only** this change set after it has been committed:
 
 ```powershell
-git revert --no-edit 45ddc2f
+git revert --no-edit 0dfb0a6 45ddc2f
 ```
 
 ## AI accuracy layer (provider + grounded triage)
