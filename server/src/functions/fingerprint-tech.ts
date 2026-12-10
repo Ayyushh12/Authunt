@@ -105,19 +105,32 @@ const VERSION_PATTERNS: Record<string, RegExp[]> = {
   'Strapi': [/Strapi\s*([\d]+(?:\.[\d]+)*)/i],
   'Vue.js': [/Vue(?:\.js)?\s*v?([\d]+(?:\.[\d]+)*)/i, /vue[.-]([\d.]+)(?:\.min)?\.js/i],
   'React': [/React\s*([\d]+(?:\.[\d]+)*)/i, /react@([\d.]+)/i],
-  'Angular': [/Angular(?:JS)?\s*([\d]+(?:\.[\d]+)*)/i],
+  // Modern Angular exposes its version on the root element, not in prose.
+  'Angular': [/Angular(?:JS)?\s*([\d]+(?:\.[\d]+)*)/i, /ng-version=["']([\d.]+)/i],
+  'jQuery': [/jquery[.-]v?([\d.]+)(?:\.min)?\.js/i, /jQuery\s+v?([\d.]+)/i],
   'PHP': [/PHP\/([\d]+(?:\.[\d]+)*)/i],
   'ASP.NET': [/ASP\.NET\s*([\d]+(?:\.[\d]+)*)/i],
+  'Microsoft ASP.NET': [/ASP\.NET\s*([\d]+(?:\.[\d]+)*)/i],
   'Microsoft IIS': [/Microsoft-IIS\/([\d.]+)/i],
+  'IIS': [/Microsoft-IIS\/([\d.]+)/i],
   'Nginx': [/nginx\/([\d.]+)/i],
   'Apache': [/Apache\/([\d.]+)/i],
+  'Apache HTTP Server': [/Apache\/([\d.]+)/i],
   'LiteSpeed': [/LiteSpeed\/([\d.]+)/i],
   'Caddy': [/Caddy\/([\d.]+)/i],
   'Tomcat': [/Tomcat\/([\d.]+)/i],
+  'Apache Tomcat': [/Tomcat\/([\d.]+)/i],
   'OpenResty': [/openresty\/([\d.]+)/i],
   'Kong': [/kong\/([\d.]+)/i],
   'Envoy': [/envoy\/([\d.]+)/i],
   'HAProxy': [/HAProxy\/([\d.]+)/i],
+  'Kestrel': [/Kestrel\/([\d.]+)/i],
+  'gunicorn': [/gunicorn\/([\d.]+)/i],
+  'Jetty': [/Jetty\(([\d.]+)\)/i, /Jetty\/([\d.]+)/i],
+  'Undertow': [/undertow\/([\d.]+)/i],
+  'Phusion Passenger': [/Phusion Passenger ([\d.]+)/i],
+  'lighttpd': [/lighttpd\/([\d.]+)/i],
+  'Hono': [/[Hh]ono\/([\d.]+)/i],
 };
 
 function assignVersions(
@@ -136,15 +149,18 @@ function assignVersions(
     if (!patterns) continue;
     for (const pattern of patterns) {
       const match = source.match(pattern);
-      if (match?.[1]) {
-        tech.version = match[1].replace(/^v/i, '');
-        tech.evidence.push({
-          signal: 'Version banner',
-          source: headerBlob.match(pattern) ? 'header' : 'html',
-          detail: `${tech.name} ${tech.version}`,
-        });
-        break;
-      }
+      if (!match?.[1]) continue;
+      const version = match[1].replace(/^v/i, '').replace(/\.+$/, '');
+      // Only accept dotted-numeric versions. A capture that caught a path or a
+      // stray number is not a version and is better omitted than guessed.
+      if (!/^\d+(?:\.\d+){0,5}$/.test(version)) continue;
+      tech.version = version;
+      tech.evidence.push({
+        signal: 'Version banner',
+        source: headerBlob.match(pattern) ? 'header' : 'html',
+        detail: `${tech.name} ${tech.version}`,
+      });
+      break;
     }
   }
 }
@@ -305,13 +321,19 @@ export function detectTechnologies(html: string, headers: Record<string, string>
 
   // ── SERVER DETECTION ──
   const serverHeader = headers['server']?.toLowerCase() || '';
+  // `cookies` normally carries the Set-Cookie join, but some callers pass only
+  // the request Cookie header. Merge both so a session cookie is never missed.
+  const cookieBlob = `${cookies || ''}; ${headers['set-cookie'] || ''}`;
   if (serverHeader.includes('nginx')) {
     server = 'Nginx';
     detectedStack.push({
       name: 'Nginx', confidence: 95, category: 'server',
       evidence: [{ signal: 'Server header', source: 'header', detail: `Server: ${headers['server']}` }],
     });
-  } else if (serverHeader.includes('apache')) {
+  } else if (serverHeader.includes('apache') && !/coyote|tomcat/.test(serverHeader)) {
+    // Apache Tomcat reports `Server: Apache-Coyote/1.1`; that is the servlet
+    // container, not the Apache HTTP Server. Mislabeling it sends the operator
+    // to the wrong paths (server-status/.htaccess instead of manager/html).
     server = 'Apache';
     detectedStack.push({
       name: 'Apache', confidence: 95, category: 'server',
@@ -356,7 +378,7 @@ export function detectTechnologies(html: string, headers: Record<string, string>
   if (poweredBy.includes('php')) {
     backend = 'PHP';
     const ev: TechEvidence[] = [{ signal: 'X-Powered-By header', source: 'header', detail: `X-Powered-By: ${headers['x-powered-by']}` }];
-    if (headers['set-cookie']?.includes('PHPSESSID')) {
+    if (cookieBlob.includes('PHPSESSID')) {
       ev.push({ signal: 'PHPSESSID cookie', source: 'cookie', detail: 'PHP session cookie found' });
     }
     detectedStack.push({ name: 'PHP', confidence: 90, category: 'language', evidence: ev });
@@ -378,7 +400,7 @@ export function detectTechnologies(html: string, headers: Record<string, string>
   }
 
   // PHP from PHPSESSID without X-Powered-By
-  if (!backend && headers['set-cookie']?.includes('PHPSESSID')) {
+  if (!backend && cookieBlob.includes('PHPSESSID')) {
     backend = 'PHP';
     detectedStack.push({
       name: 'PHP', confidence: 75, category: 'language',

@@ -20,8 +20,8 @@ interface WafSignature {
 }
 
 const SIGNATURES: WafSignature[] = [
-  { name: 'Cloudflare', headers: ['cf-ray', 'cf-request-id', 'cf-cache-status'], cookies: ['__cfduid', 'cf_clearance', '__cf_bm'], body: ['Attention Required! | Cloudflare', 'Ray ID', 'cloudflare-nginx'] },
-  { name: 'AWS WAF / ALB', headers: ['x-amzn-requestid', 'x-amzn-trace-id', 'x-amz-cf-id'], cookies: ['awselb', 'awsalb'], body: ['Request blocked', 'AWS WAF'] },
+  { name: 'Cloudflare', headers: ['cf-ray', 'cf-request-id', 'cf-cache-status', 'cf-mitigated'], cookies: ['__cfduid', 'cf_clearance', '__cf_bm'], body: ['Attention Required! | Cloudflare', 'Ray ID', 'cloudflare-nginx'] },
+  { name: 'AWS WAF / ALB', headers: ['x-amzn-requestid', 'x-amzn-trace-id', 'x-amz-cf-id', 'x-amzn-waf-action'], cookies: ['awselb', 'awsalb'], body: ['Request blocked', 'AWS WAF'] },
   { name: 'Akamai', headers: ['x-akamai-request-id', 'x-akamai-transformed', 'akamai-grn'], cookies: ['ak_bmsc', 'bm_sv', 'AKA_A2'], body: ['Access Denied', 'akamai'] },
   { name: 'Imperva / Incapsula', headers: ['x-iinfo', 'x-cdn'], cookies: ['incap_ses', 'visid_incap'], body: ['Incapsula incident ID', 'Request unsuccessful'] },
   { name: 'F5 BIG-IP ASM', headers: ['x-wa-info', 'x-cnection'], cookies: ['TS0', 'f5_cspm', 'BIGipServer'], body: ['The requested URL was rejected', 'support ID'] },
@@ -30,6 +30,13 @@ const SIGNATURES: WafSignature[] = [
   { name: 'Barracuda', headers: [], cookies: ['barra_counter_session'], body: ['Barracuda', 'You have been blocked'] },
   { name: 'Fortinet FortiWeb', headers: [], cookies: ['FORTIWAFSID'], body: ['FortiWeb', 'The URL you requested has been blocked'] },
   { name: 'Azure Front Door', headers: ['x-azure-ref', 'x-fd-int-roxy-purgeid'], cookies: ['ARRAffinity', 'ARRAffinitySameSite'], body: ['Azure Front Door', 'Request blocked'] },
+  // Bot-management / anti-automation providers are used as a front door in
+  // place of a classic WAF. Their cookies/headers are the reliable signal.
+  { name: 'DataDome', headers: ['x-datadome', 'x-datadome-cid', 'x-dd-b'], cookies: ['datadome'], body: ['datadome', 'captcha-delivery.com'] },
+  { name: 'HUMAN / PerimeterX', headers: ['x-px'], cookies: ['_px'], body: ['px-captcha', 'Please verify you are a human'] },
+  { name: 'Kasada', headers: ['x-kpsdk-ct', 'x-kpsdk-cd', 'x-kpsdk-v'], cookies: [], body: ['kpsdk', 'kasada'] },
+  { name: 'Wallarm', headers: ['x-wallarm-waf-check'], cookies: [], body: ['wallarm'] },
+  { name: 'Radware / AppWall', headers: ['x-rdwr'], cookies: [], body: ['radware'] },
 ];
 
 // Evidence markers for the payload families. A variant only becomes a HIGH

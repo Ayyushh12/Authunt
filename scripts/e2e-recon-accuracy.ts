@@ -71,8 +71,13 @@ async function run() {
     <meta name="generator" content="WordPress 6.4.2">
     <link rel="stylesheet" href="/wp-content/themes/twentytwentyfour/style.css">
     <link rel="https://api.w.org/" href="https://127.0.0.1:5201/wp-json/">
+    <link rel="modulepreload" href="/assets/modern-chunk.js">
   </head><body><a href="/about">About</a><a href="/contact">Contact</a>
-  <a href="/portal/login">Client portal</a></body></html>`;
+  <a href="/portal/login">Client portal</a>
+  <a href="https://127.0.0.1:5201.evil.example/evil-path">Sponsored</a>
+  <!-- internal note: /hidden/commented </div> -->
+  <script id="__NEXT_DATA__" type="application/json">{"props":{"api":"/api/v2/inline-route"}}</script>
+  </body></html>`;
 
   const aRoutes: Record<string, any> = {
     '/': (_q: any, s: any) => {
@@ -103,6 +108,10 @@ async function run() {
       s.writeHead(200, { 'content-type': 'application/javascript' });
       s.end(`fetch("/api/v1/users");const route="/internal/admin";axios.get("/api/v1/settings");`);
     },
+    '/assets/modern-chunk.js': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'application/javascript' });
+      s.end(`fetch("/api/v1/modern");`);
+    },
   };
   const aServer = await listen(A, aRoutes, (_q, s) => { s.writeHead(404, { 'content-type': 'text/html' }); s.end('not found'); });
   const aDomain = `127.0.0.1:${A}`;
@@ -126,6 +135,11 @@ async function run() {
   check('A crawl finds linked /portal/login', discovered.includes('/portal/login'), `found=${discovered.includes('/portal/login')}`);
   check('A crawl mines JS endpoint /api/v1/users', discovered.includes('/api/v1/users'), `found=${discovered.includes('/api/v1/users')}`);
   check('A crawl mines JS admin route /internal/admin', discovered.includes('/internal/admin'), `found=${discovered.includes('/internal/admin')}`);
+  check('A modulepreload chunk is fetched and mined', discovered.includes('/api/v1/modern'), `found=${discovered.includes('/api/v1/modern')}`);
+  check('A inline script route is mined', discovered.includes('/api/v2/inline-route'), `found=${discovered.includes('/api/v2/inline-route')}`);
+  check('A comment route is mined', discovered.includes('/hidden/commented'), `found=${discovered.includes('/hidden/commented')}`);
+  check('A closing tag in a comment is not a route', !discovered.includes('/div'), `found=${discovered.includes('/div')}`);
+  check('A cross-origin absolute link is ignored', !discovered.includes('/evil-path'), `found=${discovered.includes('/evil-path')}`);
   check('A admin candidates include portal login', (intelA.adminCandidates || []).includes('/portal/login'), `admins=${(intelA.adminCandidates || []).length}`);
   check('A crawl counts real pages', (intelA.stats?.pagesCrawled || 0) >= 1, `pages=${intelA.stats?.pagesCrawled}`);
 
@@ -277,7 +291,44 @@ async function run() {
   check('H benign "marketing" cookie does not detect F5', !hStack.some((t: any) => /f5|bigip/i.test(t.name)), `stack=${hStack.map((t: any) => t.name).join(',')}`);
   check('H cookie attributes are not treated as cookie names', !hStack.some((t: any) => /wix|squarespace/i.test(t.name)), `stack=${hStack.map((t: any) => t.name).join(',')}`);
 
-  await Promise.all([aServer, bServer, cServer, dServer, eServer, fServer, gSvelte, gRemix, gAstro, hServer].map(s => new Promise<void>(r => s.close(() => r()))));
+  // ── Scenario I: server disambiguation + runtime version banners ─────────
+  // `Server: Apache-Coyote/1.1` is Tomcat, not the Apache HTTP Server. The two
+  // have completely different exposed surfaces (manager/html vs server-status),
+  // so the primary server label must be right.
+  const I = 5212;
+  const iTomcat = await listen(I, {
+    '/': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'text/html', server: 'Apache-Coyote/1.1' });
+      s.end('<!doctype html><html><body>Tomcat app</body></html>');
+    },
+  }, (_q, s) => { s.writeHead(404, { 'content-type': 'text/html' }); s.end('not found'); });
+  const fpI = await callJson(fingerprint, { domain: `127.0.0.1:${I}` });
+  check('I Apache-Coyote is labelled Tomcat', /tomcat/i.test(String(fpI.fingerprint?.server)), `server=${fpI.fingerprint?.server}`);
+  check('I Coyote is not labelled Apache HTTP Server', !(fpI.fingerprint?.technologies || []).some((t: string) => /^apache$/i.test(t)), `techs=${(fpI.fingerprint?.technologies || []).join(',')}`);
+
+  const I2 = 5213;
+  const iKestrel = await listen(I2, {
+    '/': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'text/html', server: 'Kestrel/8.0.1' });
+      s.end('<!doctype html><html><body>ASP.NET Core</body></html>');
+    },
+  }, (_q, s) => { s.writeHead(404, { 'content-type': 'text/html' }); s.end('not found'); });
+  const fpI2 = await callJson(fingerprint, { domain: `127.0.0.1:${I2}` });
+  const kestrel = (fpI2.fingerprint?.detectedStack || []).find((t: any) => t.name === 'Kestrel');
+  check('I Kestrel server version extracted', kestrel?.version === '8.0.1', `version=${kestrel?.version}`);
+
+  const I3 = 5214;
+  const iAngular = await listen(I3, {
+    '/': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'text/html', server: 'nginx/1.25.3' });
+      s.end('<!doctype html><html><body><app-root ng-version="17.3.1"></app-root><script src="/main.js"></script></body></html>');
+    },
+  }, (_q, s) => { s.writeHead(404, { 'content-type': 'text/html' }); s.end('not found'); });
+  const fpI3 = await callJson(fingerprint, { domain: `127.0.0.1:${I3}` });
+  const angular = (fpI3.fingerprint?.detectedStack || []).find((t: any) => t.name === 'Angular');
+  check('I Angular ng-version extracted', angular?.version === '17.3.1', `version=${angular?.version}`);
+
+  await Promise.all([aServer, bServer, cServer, dServer, eServer, fServer, gSvelte, gRemix, gAstro, hServer, iTomcat, iKestrel, iAngular].map(s => new Promise<void>(r => s.close(() => r()))));
 
   const passed = results.filter(r => r.pass).length;
   console.log(`\n${passed}/${results.length} checks passed`);

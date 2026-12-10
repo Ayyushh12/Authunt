@@ -31,28 +31,60 @@ interface IntelResult {
   };
 }
 
-// Extract all JS file URLs from HTML
+// Extract all JS file URLs from HTML. Both classic <script src> and modern
+// module-preload links are included: Vite, Next.js and Astro emit the route
+// chunks as <link rel="modulepreload"> rather than <script>.
 function extractJsFiles(html: string, domain: string, forceHttp: boolean = false): string[] {
   const jsFiles: string[] = [];
   const protocol = forceHttp ? 'http://' : 'https://';
 
+  const add = (src: string) => {
+    if (!src) return;
+    let absolute = src;
+    if (src.startsWith('//')) {
+      absolute = `${forceHttp ? 'http:' : 'https:'}${src}`;
+    } else if (src.startsWith('/')) {
+      absolute = `${protocol}${domain}${src}`;
+    } else if (!/^https?:\/\//i.test(src)) {
+      absolute = `${protocol}${domain}/${src}`;
+    }
+    // `.json` contains `.js` as a substring; only real script URLs are fetched.
+    if (!/\.m?js(?:[?#]|$)/i.test(absolute)) return;
+    if (/cdn\.|analytics|gtag/i.test(absolute)) return;
+    jsFiles.push(absolute);
+  };
+
   // Match <script src="..."> patterns
   const scriptMatches = html.matchAll(/<script[^>]*src\s*=\s*["']([^"']+)["'][^>]*>/gi);
-  for (const match of scriptMatches) {
-    let src = match[1];
-    if (src.startsWith('//')) {
-      src = forceHttp ? 'http:' + src : 'https:' + src;
-    } else if (src.startsWith('/')) {
-      src = `${protocol}${domain}${src}`;
-    } else if (!src.startsWith('http')) {
-      src = `${protocol}${domain}/${src}`;
-    }
-    if (src.includes('.js') && !src.includes('cdn.') && !src.includes('analytics') && !src.includes('gtag')) {
-      jsFiles.push(src);
-    }
+  for (const match of scriptMatches) add(match[1]);
+
+  // <link rel="modulepreload" href="..."> / <link rel="preload" as="script">
+  const linkMatches = html.matchAll(/<link\b([^>]*)>/gi);
+  for (const match of linkMatches) {
+    const attrs = match[1] || '';
+    if (!/\brel\s*=\s*["'](?:modulepreload|preload)["']/i.test(attrs)) continue;
+    if (!/\bmodulepreload\b/i.test(attrs) && !/\bas\s*=\s*["']script["']/i.test(attrs)) continue;
+    const href = attrs.match(/\bhref\s*=\s*["']([^"']+)["']/i)?.[1];
+    if (href) add(href);
   }
 
   return [...new Set(jsFiles)];
+}
+
+// Inline <script> bodies carry the RSC/Nuxt/Remix payloads on modern
+// frameworks. They are executable application data, so route strings in them
+// are real entry points, unlike prose or documentation samples.
+function extractInlineScripts(html: string): string[] {
+  const bodies: string[] = [];
+  const scriptRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = scriptRe.exec(html))) {
+    const attrs = match[1] || '';
+    if (/\bsrc\s*=/i.test(attrs)) continue;
+    const body = match[2] || '';
+    if (body.trim().length > 0) bodies.push(body);
+  }
+  return bodies;
 }
 
 // Mine endpoints from JavaScript content
@@ -68,6 +100,8 @@ function mineJsEndpoints(jsContent: string): string[] {
     /endpoint\s*:\s*["'`]([^"'`]+)["'`]/gi,
     /path\s*:\s*["'`]([^"'`]+)["'`]/gi,
     /href\s*:\s*["'`]([^"'`]+)["'`]/gi,
+    // JSON payloads embedded in bundles and inline scripts: {"api":"/v1/x"}.
+    /[:=]\s*["'`](\/[^"'`\s]{2,100})["'`]/g,
   ];
 
   for (const pattern of fetchPatterns) {
@@ -133,12 +167,10 @@ function mineJsEndpoints(jsContent: string): string[] {
 
   return [...new Set(endpoints)].filter(e =>
     e.startsWith('/') &&
-    !e.includes('.js') &&
-    !e.includes('.css') &&
-    !e.includes('.png') &&
-    !e.includes('.jpg') &&
-    !e.includes('.svg') &&
-    e.length > 1 &&
+    !e.startsWith('//') &&
+    !e.includes('${') &&
+    !/\.(?:js|mjs|css|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|eot|map)(?:[?#]|$)/i.test(e) &&
+    e.length > 2 &&
     e.length < 100
   );
 }
@@ -146,50 +178,61 @@ function mineJsEndpoints(jsContent: string): string[] {
 // Extract hidden paths from HTML comments
 function extractHtmlComments(html: string): string[] {
   const paths: string[] = [];
+  // Closing tags and HTML examples inside comments produce tokens like `/div`
+  // or `/span`; they are markup, not routes.
+  const HTML_TAGS = new Set([
+    'div', 'span', 'a', 'p', 'li', 'ul', 'ol', 'dl', 'dt', 'dd', 'script', 'style',
+    'body', 'html', 'head', 'form', 'input', 'img', 'br', 'hr', 'table', 'tr', 'td',
+    'th', 'thead', 'tbody', 'section', 'article', 'header', 'footer', 'nav', 'main',
+    'svg', 'path', 'button', 'select', 'option', 'textarea', 'label', 'iframe',
+    'meta', 'link', 'strong', 'em', 'small', 'code', 'pre', 'blockquote', 'video',
+    'source', 'picture', 'template', 'noscript',
+  ]);
 
   // Match HTML comments
   const commentMatches = html.matchAll(/<!--([\s\S]*?)-->/g);
   for (const match of commentMatches) {
     const comment = match[1];
-    // Look for paths in comments
-    const pathMatches = comment.matchAll(/(?:\/[a-zA-Z0-9_-]+)+/g);
+    // Look for route-shaped tokens only: a leading slash, then one or more
+    // segments made of path characters. This excludes prose and closing tags.
+    const pathMatches = comment.matchAll(/\/[A-Za-z0-9][A-Za-z0-9._~-]*(?:\/[A-Za-z0-9._~-]+)*/g);
     for (const pathMatch of pathMatches) {
-      if (pathMatch[0].length > 2 && pathMatch[0].length < 60) {
-        paths.push(pathMatch[0]);
-      }
+      const candidate = pathMatch[0].replace(/[._~-]+$/, '');
+      if (candidate.length <= 2 || candidate.length >= 60) continue;
+      const firstSegment = candidate.slice(1).split('/')[0].toLowerCase();
+      if (HTML_TAGS.has(firstSegment)) continue;
+      paths.push(candidate);
     }
   }
 
   return [...new Set(paths)];
 }
 
-// Extract internal links from HTML
+// Extract internal links from HTML. Every candidate is resolved against the
+// target origin and rejected if it lands on another host, so a link to
+// `https://notexample.com/...` cannot inject a path that was never on the site.
 function extractInternalLinks(html: string, domain: string): string[] {
   const links: string[] = [];
+  const seen = new Set<string>();
+  const add = (candidate: string) => {
+    if (!candidate || /^(?:mailto|tel|javascript|data|blob):/i.test(candidate)) return;
+    const path = sameOriginPath(candidate, domain);
+    if (!path || path.length <= 1 || path.length >= 160) return;
+    if (ASSET_EXT.test(path)) return;
+    if (seen.has(path)) return;
+    seen.add(path);
+    links.push(path);
+  };
 
   // Match href attributes
   const hrefMatches = html.matchAll(/href\s*=\s*["']([^"']+)["']/gi);
-  for (const match of hrefMatches) {
-    let href = match[1];
-    if (href.startsWith('/') && !href.includes('.css') && !href.includes('.js')) {
-      links.push(href.split('?')[0].split('#')[0]);
-    } else if (href.includes(domain) && !href.includes('.css') && !href.includes('.js')) {
-      try {
-        const url = new URL(href);
-        links.push(url.pathname);
-      } catch { /* ignore */ }
-    }
-  }
+  for (const match of hrefMatches) add(match[1]);
 
   // Match action attributes
   const actionMatches = html.matchAll(/action\s*=\s*["']([^"']+)["']/gi);
-  for (const match of actionMatches) {
-    if (match[1].startsWith('/')) {
-      links.push(match[1]);
-    }
-  }
+  for (const match of actionMatches) add(match[1]);
 
-  return [...new Set(links)].filter(l => l.length > 1 && l.length < 100);
+  return links;
 }
 
 // ── Whole-site crawl helpers ─────────────────────────────────────────────
@@ -568,9 +611,15 @@ export const handler = async (req: Request): Promise<Response> => {
       }
     }
 
+    // Inline script bodies (RSC/Nuxt/Remix payloads) are application data too.
+    // Mining them finds routes that never appear in an external bundle, e.g.
+    // endpoints embedded in <script id="__NEXT_DATA__">.
+    for (const pageHtml of htmlByPage) {
+      jsEndpoints.push(...mineJsEndpoints(extractInlineScripts(pageHtml).join('\n')));
+    }
+
     result.extractedEndpoints = [...new Set(jsEndpoints)];
     result.stats.endpointsExtracted = result.extractedEndpoints.length;
-
     // Filter for API routes
     result.apiRoutes = result.extractedEndpoints.filter(e =>
       e.includes('/api') || e.includes('/v1') || e.includes('/v2') || e.includes('/graphql')

@@ -236,6 +236,26 @@ function startUnstable(): Promise<http.Server> {
     });
 }
 
+/**
+ * I. Vulnerable Next.js middleware: /admin is normally 403, but the internal
+ *    `x-middleware-subrequest` header with the middleware module repeated five
+ *    times skips the auth middleware (CVE-2025-29927).
+ */
+function startMiddlewareBypass(): Promise<http.Server> {
+    return new Promise(resolve => {
+        const server = http.createServer((req, res) => {
+            const path = rawPath(req.url || '/');
+            if (path === '/') return send(res, 200, '<h1>Home page</h1>');
+            if (path !== '/admin') return send(res, 404, '<h1>Not Found</h1>');
+            const subrequest = String(req.headers['x-middleware-subrequest'] || '');
+            const repetitions = (subrequest.match(/middleware/gi) || []).length;
+            if (repetitions >= 5) return send(res, 200, ADMIN_HTML);
+            return send(res, 403, '<h1>Forbidden</h1>');
+        });
+        server.listen(0, '127.0.0.1', () => resolve(server));
+    });
+}
+
 function portOf(server: http.Server): number {
     return (server.address() as AddressInfo).port;
 }
@@ -321,6 +341,7 @@ async function main() {
     const methodOverride = await startMethodOverride();
     const ipv6Spoof = await startIpv6Spoof();
     const unstable = await startUnstable();
+    const middlewareBypass = await startMiddlewareBypass();
 
     try {
         console.log('\n=== A. SECURE ORIGIN (real bypasses must be found) ===');
@@ -408,6 +429,15 @@ async function main() {
         check('H unstable candidate was re-verified', (h.stats?.reverified || 0) > 0,
             `reverified=${h.stats?.reverified}, unstable=${h.stats?.unstableFiltered}`);
 
+        console.log('\n=== I. NEXT.JS MIDDLEWARE SUBREQUEST BYPASS (CVE-2025-29927) ===');
+        const i = await runBypass(`http://127.0.0.1:${portOf(middlewareBypass)}`, '/admin');
+        const iTechniques = i.results.flatMap(result => [String(result.technique), ...(result.alsoVia || []).map(String)]);
+        const iSuccesses = i.results.filter(result => result.success);
+        check('I stream completed', i.complete);
+        check('I middleware subrequest bypass found', iSuccesses.length > 0 &&
+            iTechniques.some(t => /middleware-subrequest/i.test(t)),
+            `${iSuccesses.length} successes`);
+
         console.log('\nSummary:');
         console.log(`  A successes=${successes.length}, partial=${a.results.length - successes.length}, planned=${a.stats?.planned}`);
         console.log(`  B filtered=${b.stats?.falsePositivesFiltered || 0}, results=${b.results.length}`);
@@ -417,6 +447,7 @@ async function main() {
         console.log(`  F successes=${fSuccesses.length}`);
         console.log(`  G successes=${gSuccesses.length}`);
         console.log(`  H false positives=${hSuccesses.length}, reverified=${h.stats?.reverified || 0}`);
+        console.log(`  I successes=${iSuccesses.length}`);
         console.log(process.exitCode ? '\nRESULT: FAILED' : '\nRESULT: ALL CHECKS PASSED');
     } finally {
         secure.close();
@@ -427,6 +458,7 @@ async function main() {
         methodOverride.close();
         ipv6Spoof.close();
         unstable.close();
+        middlewareBypass.close();
     }
 }
 

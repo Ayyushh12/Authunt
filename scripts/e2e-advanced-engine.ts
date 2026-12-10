@@ -346,6 +346,13 @@ response similarity stays high no matter which key is supplied.</p></body></html
       return send(res, 200, HOMEPAGE);
     }
 
+    if (path === '/waf-passive') {
+      return send(res, 200, HOMEPAGE, {
+        'x-datadome': 'protected',
+        'set-cookie': 'datadome=abc123; Path=/; HttpOnly',
+      });
+    }
+
     if (path === '/cms') {
       return send(res, 200, `<!doctype html><html><head><title>Mock CMS</title>
 <meta name="generator" content="WordPress 6.4"><link rel="stylesheet" href="/wp-content/themes/mock/style.css"></head>
@@ -538,6 +545,9 @@ async function main() {
 
       const bypass = await runModule(handler, 'waf', `${origin}/waf-bypass`, { level: 'active', encoding: 'double' });
       check('a variant that reaches the app is reported', has(bypass, /\[(?:HIGH|MEDIUM)\] WAF rule bypass/), bypass.join(' | '));
+
+      const passive = await runModule(handler, 'waf', `${origin}/waf-passive`, { level: 'passive' });
+      check('bot-management provider is attributed from headers/cookies', has(passive, /WAF\/CDN signatures:.*DataDome/i), passive.join(' | '));
     }
 
     // ── Cookies ────────────────────────────────────────────────────────────
