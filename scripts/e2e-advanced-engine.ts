@@ -124,6 +124,10 @@ function makeServer(state: MockState): http.Server {
       return send(res, 200, JSON.stringify([{ id: 1, name: 'admin', slug: 'admin' }]), { 'Content-Type': 'application/json' });
     }
 
+    if (path === '/graphql') {
+      return send(res, 200, JSON.stringify({ data: { __schema: { queryType: { name: 'Query' } } } }), { 'Content-Type': 'application/json' });
+    }
+
     if (path === '/api/me') {
       const auth = String(req.headers.authorization || '');
       if (!auth.startsWith('Bearer ')) {
@@ -602,6 +606,7 @@ async function main() {
     {
       const lines = await runModule(handler, 'cms', `${origin}/cms`, { framework: 'wordpress', aggressiveness: 'high' });
       check('WordPress REST user exposure reported', has(lines, /\[HIGH\] WordPress REST API exposes user accounts/), lines.filter(l => /WordPress REST/.test(l)).join(' | '));
+      check('GraphQL introspection requires a data shape', has(lines, /\[MEDIUM\] GraphQL introspection is enabled/), lines.filter(l => /GraphQL/.test(l)).join(' | '));
     }
 
     // ── 403 early exit ─────────────────────────────────────────────────────

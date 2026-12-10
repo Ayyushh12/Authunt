@@ -30,7 +30,8 @@ async function checkWordPress(target: Target, log: LogFn, aggressive: boolean, c
   const users = await request(`${target.origin}/wp-json/wp/v2/users`, { timeoutMs: 5000 });
   if (
     users && users.status === 200 && !isSoft404(users, cal) &&
-    /\[\s*\{/.test(users.body) && /"id"\s*:/.test(users.body) && /"slug"\s*:/.test(users.body)
+    /\[\s*\{/.test(users.body) && /"id"\s*:/.test(users.body) &&
+    /"slug"\s*:/.test(users.body) && /"name"\s*:/.test(users.body)
   ) {
     findings++;
     log(`[HIGH] WordPress REST API exposes user accounts at /wp-json/wp/v2/users (${users.body.length}B).`);
@@ -66,7 +67,7 @@ async function checkWordPress(target: Target, log: LogFn, aggressive: boolean, c
     for (const path of backups) {
       if (Date.now() >= deadline) break;
       const res = await request(`${target.origin}${path}`, { timeoutMs: 4000 });
-      if (!res || res.status !== 200) continue;
+      if (!res || res.status !== 200 || isSoft404(res, cal)) continue;
       const verdict = validateSensitivePayload(path, res.body, res.bytes, res.contentType);
       if (verdict.valid) {
         findings++;
@@ -188,7 +189,7 @@ async function checkGenericExposures(target: Target, log: LogFn, cal: Calibratio
   });
   if (
     graphql && graphql.status === 200 && !isSoft404(graphql, cal) &&
-    /__schema/.test(graphql.body) && /queryType/.test(graphql.body)
+    /"data"\s*:/.test(graphql.body) && /__schema/.test(graphql.body) && /"queryType"\s*:/.test(graphql.body)
   ) {
     findings++;
     log(`[MEDIUM] GraphQL introspection is enabled at /graphql. The schema can be mapped without authentication.`);
