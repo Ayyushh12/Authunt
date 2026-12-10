@@ -18,6 +18,8 @@ Nothing here is imported by the app at runtime.
 | 403 precision (shape-aware controls) | `6af72c3` | `ad86af1` → `df75aef` |
 | Payload corpus wiring (advanced modules) | `8166e78` | `3edfcb1` → `7087553` |
 | Post-corpus accuracy audit | `3a8c955` | `2880f23` → `e42d369` |
+| Modern stack/tech detection | `bdb4b7f` | `6e5590f` |
+| Recon/bypass accuracy (versions, mining, middleware) | `6e5590f` | `8bd45eb` |
 
 ## Baseline (403 bypasser & login intruder)
 
@@ -362,6 +364,54 @@ git revert --no-edit e42d369 056f2e2 8ba6c21 2880f23
 
 (Revert newest first. The changes are independent of the corpus-wiring commits,
 so this keeps the curated corpus and the calibrated engines intact.)
+
+## Modern stack and protocol accuracy
+
+| Item | Value |
+| --- | --- |
+| Baseline for tech overhaul | `bdb4b7f` — *docs(backup): record post-corpus accuracy audit and revert path* |
+| Tech overhaul commit | `6e5590f` — *fix(recon): markup-aware tech detection, versions and modern stacks* |
+| Accuracy commit | `8bd45eb` — *fix(recon,bypass): version extraction, JS mining, middleware bypass, WAF attribution* |
+| Verification harnesses | `scripts/e2e-recon-accuracy.ts` (38), `scripts/e2e-403-bypass.ts` (middleware origin I), `scripts/e2e-advanced-engine.ts` (44) |
+
+What these change sets fix:
+
+- **Tech detection reads structure, not prose.** Weak signals come only from
+  tag attributes and inline script/style bodies. Text nodes and
+  `<pre>/<code>/<textarea>` documentation are excluded, so marketing copy and
+  changelogs cannot invent a framework. Set-Cookie attributes (`Path`,
+  `HttpOnly`, …) are not treated as cookie names.
+- **Server banners are disambiguated.** `Apache-Coyote` is labelled Tomcat
+  (not Apache HTTP Server); PHP is detected from the cookie blob as well as
+  `X-Powered-By`; versions are extracted for IIS, ASP.NET, Apache, Tomcat,
+  Kestrel, gunicorn, Jetty, Undertow, Passenger, lighttpd and Hono, plus
+  Angular `ng-version` and jQuery. Only strict dotted-numeric versions are
+  reported.
+- **2026-era stacks are recognised.** SvelteKit, Remix, Astro, Qwik, SolidJS,
+  Ember, Redwood and edge runtimes (OpenResty, Envoy, Kong, HAProxy, Fly.io,
+  Hono, Bun, Deno) plus modern `TECH_PATHS` entries are covered by the
+  Wappalyzer-derived signatures.
+- **Deep intel mines executable data.** `modulepreload`/`preload` assets are
+  crawled, inline `<script>` bodies are parsed as RSC/Nuxt/Remix payloads, and
+  `.json` assets, HTML comments, closing-tag fragments and cross-origin links
+  are rejected so routes are not invented from markup noise.
+- **403 engine covers Next.js middleware bypass.** The
+  `x-middleware-subrequest` header (repeated middleware module path,
+  CVE-2025-29927) is tested as a real 2025-era auth bypass. It only counts on a
+  differential response with real content, so a catch-all origin still scores
+  zero.
+- **WAF attribution includes bot-management front doors.** DataDome,
+  HUMAN/PerimeterX, Kasada, Wallarm and Radware are identified from
+  headers/cookies when they replace a classic WAF.
+
+To revert these change sets after they are committed:
+
+```powershell
+git revert --no-edit 8bd45eb 6e5590f
+```
+
+(Revert newest first. The frontend redesign and the untracked test files are
+unrelated to these commits and stay untouched.)
 
 ## AI accuracy layer (provider + grounded triage)
 
