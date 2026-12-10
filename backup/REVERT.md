@@ -20,6 +20,7 @@ Nothing here is imported by the app at runtime.
 | Post-corpus accuracy audit | `3a8c955` | `2880f23` → `e42d369` |
 | Modern stack/tech detection | `bdb4b7f` | `6e5590f` |
 | Recon/bypass accuracy (versions, mining, middleware) | `6e5590f` | `8bd45eb` |
+| Advanced module precision (CAPTCHA/cache/logger) | `8bd45eb` | `45ddc2f` |
 
 ## Baseline (403 bypasser & login intruder)
 
@@ -372,7 +373,7 @@ so this keeps the curated corpus and the calibrated engines intact.)
 | Baseline for tech overhaul | `bdb4b7f` — *docs(backup): record post-corpus accuracy audit and revert path* |
 | Tech overhaul commit | `6e5590f` — *fix(recon): markup-aware tech detection, versions and modern stacks* |
 | Accuracy commit | `8bd45eb` — *fix(recon,bypass): version extraction, JS mining, middleware bypass, WAF attribution* |
-| Verification harnesses | `scripts/e2e-recon-accuracy.ts` (38), `scripts/e2e-403-bypass.ts` (middleware origin I), `scripts/e2e-advanced-engine.ts` (44) |
+| Verification harnesses | `scripts/e2e-recon-accuracy.ts` (38), `scripts/e2e-403-bypass.ts` (middleware origin I), `scripts/e2e-advanced-engine.ts` (49) |
 
 What these change sets fix:
 
@@ -412,6 +413,38 @@ git revert --no-edit 8bd45eb 6e5590f
 
 (Revert newest first. The frontend redesign and the untracked test files are
 unrelated to these commits and stay untouched.)
+
+## Advanced module precision (CAPTCHA, cache, logger)
+
+| Item | Value |
+| --- | --- |
+| Baseline | `8bd45eb` — *fix(recon,bypass): version extraction, JS mining, middleware bypass, WAF attribution* |
+| Improvement commit | `45ddc2f` — *fix(advanced): precise CAPTCHA attribution, cache and logger evidence* |
+| Verification harness | `scripts/e2e-advanced-engine.ts` (49 checks) |
+
+What this change set fixes:
+
+- **CAPTCHA engines are detected from structure, not prose.** Only script
+  sources, widget classes/`data-*` attributes and inline script bodies are
+  inspected; meta descriptions, links, comments and `<pre>/<code>` docs are
+  ignored. reCAPTCHA v3 is labelled v3 (not v2), the response field matches the
+  widget (hCaptcha/Turnstile/Friendly/Altcha), and the test sends the session
+  cookie plus Origin/Referer so a session or WAF rejection is not mistaken for
+  enforcement. Friendly Captcha, Altcha and MTCaptcha are covered.
+- **Cache evidence is not manufactured by a catch-all.** STALE/PRERENDER count
+  as cache hits, `s-maxage=0` is not cacheable, and a cached catch-all shell is
+  filtered before cache-key confusion is reported.
+- **Proxy-header warnings require proof.** `X-Forwarded-Host` is only flagged
+  when its canary is actually reflected; repeated open-redirect aliases are
+  reported once.
+- **Source maps are found on `.mjs` too**, and both the root and target pages
+  are inspected.
+
+To revert **only** this change set after it has been committed:
+
+```powershell
+git revert --no-edit 45ddc2f
+```
 
 ## AI accuracy layer (provider + grounded triage)
 
