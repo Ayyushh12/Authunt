@@ -186,6 +186,12 @@ function makeServer(state: MockState): http.Server {
       return send(res, 200, html, { 'Cache-Control': 'no-store', 'X-Cache': 'MISS' });
     }
 
+    if (rawUrl.startsWith('/cache-shell')) {
+      // Catch-all shell cached for every path shape: a cache HIT here proves
+      // nothing about cache-key confusion.
+      return send(res, 200, HOMEPAGE, { 'Cache-Control': 'public, max-age=60', 'X-Cache': 'HIT' });
+    }
+
     if (path === '/cache-poison') {
       const forwarded = String(req.headers['x-forwarded-host'] || '');
       if (forwarded) state.poisonedHost = forwarded;
@@ -246,6 +252,23 @@ function makeServer(state: MockState): http.Server {
       }
       // Broken validator: any value (including no token) is accepted.
       return send(res, 200, '<html><body><h1>Profile saved successfully</h1></body></html>');
+    }
+
+    if (path === '/captcha-marketing') {
+      // Marketing/documentation text mentions CAPTCHA engines but has no
+      // widget markup; structural detection must stay silent.
+      return send(res, 200, `<!doctype html><html><head><title>How we protect accounts</title>
+<meta name="description" content="We use reCAPTCHA v3, hCaptcha and Cloudflare Turnstile behind the scenes."></head><body>
+<h1>How we protect accounts</h1>
+<p>We use reCAPTCHA v3, hCaptcha and Cloudflare Turnstile behind the scenes.</p>
+<pre>class="g-recaptcha" data-sitekey="docs-only"</pre>
+</body></html>`);
+    }
+
+    if (path === '/captcha-v3') {
+      return send(res, 200, `<!doctype html><html><head><title>v3 target</title>
+<script src="https://www.google.com/recaptcha/api.js?render=test-site-key"></script></head>
+<body><script>grecaptcha.execute('test-site-key', {action: 'login'})</script></body></html>`);
     }
 
     if (path === '/captcha-ok' || path === '/captcha-bad') {
@@ -469,6 +492,9 @@ async function main() {
 
       const prefix = await runModule(handler, 'timestamp', `${origin}/cache-prefix`, { tactic: 'unkeyed' });
       check('X-Forwarded-Prefix poisoning is confirmed on replay', has(prefix, /Web cache poisoning confirmed via X-Forwarded-Prefix/), prefix.filter(l => /cache poisoning|X-Forwarded-Prefix/.test(l)).join(' | '));
+
+      const shell = await runModule(handler, 'timestamp', `${origin}/cache-shell`, { tactic: 'unkeyed' });
+      check('cached catch-all shell is not cache-key confusion', !has(shell, /Cache-key confusion confirmed/), shell.filter(l => /Cache-key/.test(l)).join(' | '));
     }
 
     // ── JWT ────────────────────────────────────────────────────────────────
@@ -497,6 +523,12 @@ async function main() {
 
       const safe = await runModule(handler, 'logger', `${origin}/safe-ssti`, { intensity: 'deep', cors: 'disabled' });
       check('literal reflection + marketing "49" is not SSTI', !has(safe, /\[CRITICAL\] Server-Side Template Injection/), safe.filter(l => /Template Injection|94011/.test(l)).join(' | '));
+
+      const reflectedHost = await runModule(handler, 'logger', `${origin}/cache-reflect`, { intensity: 'deep', cors: 'disabled' });
+      check('reflected X-Forwarded-Host is flagged', has(reflectedHost, /\[WARN\] The X-Forwarded-Host canary was reflected/), reflectedHost.filter(l => /X-Forwarded-Host/.test(l)).join(' | '));
+
+      const quietHost = await runModule(handler, 'logger', `${origin}/cms`, { intensity: 'deep', cors: 'disabled' });
+      check('no forwarded-host warning without reflection', !has(quietHost, /X-Forwarded-Host canary was reflected/), quietHost.filter(l => /X-Forwarded-Host/.test(l)).join(' | '));
     }
 
     // ── CSRF ───────────────────────────────────────────────────────────────
@@ -521,6 +553,12 @@ async function main() {
 
       const vulnerable = await runModule(handler, 'captcha', `${origin}/captcha-bad`);
       check('CAPTCHA accepting an empty token is reported', has(vulnerable, /\[HIGH\] CAPTCHA form .* accepted/), vulnerable.filter(l => /CAPTCHA form/.test(l)).join(' | '));
+
+      const marketing = await runModule(handler, 'captcha', `${origin}/captcha-marketing`);
+      check('marketing text does not invent a CAPTCHA engine', !has(marketing, /detected in the page structure/), marketing.filter(l => /detected/.test(l)).join(' | '));
+
+      const v3 = await runModule(handler, 'captcha', `${origin}/captcha-v3`);
+      check('reCAPTCHA v3 is labelled v3, not v2', has(v3, /Google reCAPTCHA v3 detected/) && !has(v3, /Google reCAPTCHA v2 detected/), v3.filter(l => /reCAPTCHA/.test(l)).join(' | '));
     }
 
     // ── Rate limit ─────────────────────────────────────────────────────────

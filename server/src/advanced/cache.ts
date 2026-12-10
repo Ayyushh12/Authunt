@@ -16,10 +16,12 @@ import {
 
 function cacheState(res: HttpResponse | null): string {
   if (!res) return 'none';
-  const raw = `${res.headers['x-cache'] || ''} ${res.headers['cf-cache-status'] || ''} ${res.headers['x-vercel-cache'] || ''} ${res.headers['x-cache-status'] || ''}`.toLowerCase();
-  if (/\bhit\b|hit-from|tcp_hit/.test(raw)) return 'hit';
-  if (/\bmiss\b|tcp_miss/.test(raw)) return 'miss';
-  if (/\b(dynamic|bypass|expired|stale|revalidated)\b/.test(raw)) return 'dynamic';
+  const raw = `${res.headers['x-cache'] || ''} ${res.headers['cf-cache-status'] || ''} ${res.headers['x-vercel-cache'] || ''} ${res.headers['x-cache-status'] || ''} ${res.headers['x-proxy-cache'] || ''}`.toLowerCase();
+  // STALE/PRERENDER mean a cached copy was served (possibly revalidated), so
+  // they still count as shared-cache evidence for a poisoning replay.
+  if (/\b(?:hit|stale|prerender)\b|hit-from|tcp_hit/.test(raw)) return 'hit';
+  if (/\b(?:miss|tcp_miss)\b/.test(raw)) return 'miss';
+  if (/\b(?:dynamic|bypass|expired|revalidated)\b/.test(raw)) return 'dynamic';
   const age = Number(res.headers['age'] || '0');
   if (age > 0) return 'hit';
   return 'unknown';
@@ -28,7 +30,8 @@ function cacheState(res: HttpResponse | null): string {
 function isCacheable(res: HttpResponse | null): boolean {
   if (!res) return false;
   const cc = (res.headers['cache-control'] || '').toLowerCase();
-  return /(?:public|s-maxage|max-age=[1-9])/.test(cc) && !/no-store|private/.test(cc);
+  // `s-maxage=0` / `max-age=0` prove the opposite of cacheability.
+  return /(?:public|s-maxage=[1-9]|max-age=[1-9])/.test(cc) && !/no-store|private/.test(cc);
 }
 
 function staticPath(path: string, suffix: string, nonce: string): string {
@@ -155,6 +158,9 @@ export async function runTimestampInjector(target: Target, log: LogFn, opt: Reco
       const first = await request(url, { timeoutMs: 6000 });
       const second = await request(url, { timeoutMs: 6000 });
       if (!first || !second) continue;
+      // A catch-all/soft-404 origin returns the same shell for every shape and
+      // may cache it. That is not cache-key confusion.
+      if (isSoft404(first, cal)) continue;
       if (cacheState(second) === 'hit' && similarity(first, baseline) >= 0.82) {
         confirmed++;
         log(`[HIGH] Cache-key confusion confirmed (${variant.name}): ${variantPath} was cached while returning the dynamic page.`);

@@ -155,20 +155,26 @@ export async function runNessusLoader(target: Target, log: LogFn, opt: Record<st
   });
 
   // Source maps are a common high-value leak and need their own JSON proof.
-  if (Date.now() < deadline - 5000 && cal.root) {
+  if (Date.now() < deadline - 5000 && (cal.root || cal.target)) {
     log(`[ACTIVE] Checking same-origin JavaScript source maps...`);
     const scripts = new Set<string>();
-    const re = /(?:src|href)\s*=\s*["']([^"']+\.js(?:\?[^"']*)?)["']/gi;
-    let match: RegExpExecArray | null;
-    while ((match = re.exec(cal.root.body))) {
-      try {
-        const url = new URL(match[1], target.origin);
-        if (url.origin === target.origin) scripts.add(url.pathname);
-      } catch { /* ignore invalid URL */ }
-      if (scripts.size >= 10) break;
+    const re = /(?:src|href)\s*=\s*["']([^"']+\.m?js(?:\?[^"']*)?)["']/gi;
+    for (const page of [cal.root, cal.target]) {
+      if (!page || scripts.size >= 12) continue;
+      let match: RegExpExecArray | null;
+      while ((match = re.exec(page.body))) {
+        try {
+          const url = new URL(match[1], target.origin);
+          if (url.origin === target.origin) scripts.add(url.pathname);
+        } catch { /* ignore invalid URL */ }
+        if (scripts.size >= 12) break;
+      }
     }
-    for (const script of [...scripts].slice(0, 10)) {
+    const testedMaps = new Set<string>();
+    for (const script of [...scripts].slice(0, 12)) {
       if (Date.now() >= deadline) break;
+      if (testedMaps.has(script)) continue;
+      testedMaps.add(script);
       const mapRes = await request(`${target.origin}${script}.map`, { timeoutMs: 4000, maxBytes: 3_000_000 });
       if (mapRes && mapRes.status === 200 && sourceMapLooksValid(mapRes.body) && !looksLikeHtml(mapRes.body, mapRes.contentType)) {
         exposed++;

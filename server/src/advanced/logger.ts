@@ -4,7 +4,6 @@ import {
   type HttpResponse,
   request,
   calibrate,
-  similarity,
   appendQuery,
 } from './shared.js';
 
@@ -33,6 +32,7 @@ async function testOpenRedirect(target: Target, log: LogFn, deadline: number): P
   const canary = 'https://authunt-redirect.example/landing';
   const params = ['next', 'url', 'return', 'redirect', 'redirect_uri', 'to', 'continue', 'dest'];
   const control = 'authunt-control-value';
+  const reported = new Set<string>();
 
   for (const param of params) {
     if (Date.now() >= deadline) break;
@@ -48,6 +48,10 @@ async function testOpenRedirect(target: Target, log: LogFn, deadline: number): P
 
     const controlLocation = controlRes?.location || '';
     if (location.startsWith('https://authunt-redirect.example') && !controlLocation.startsWith('https://authunt-redirect.example')) {
+      // Several aliases (url/return/redirect) often drive the same sink; report
+      // the sink once instead of inflating the finding count.
+      if (reported.has(location)) continue;
+      reported.add(location);
       issues++;
       log(`[HIGH] Open redirect in ?${param}=: the server sent Location: ${probeRes.location} while a control value did not redirect off-origin.`);
     }
@@ -165,12 +169,19 @@ export async function runLogger(target: Target, log: LogFn, opt: Record<string, 
   // response when an unkeyed header is added? This is informational unless it
   // changes the page in a security-relevant way.
   if (deep) {
+    const forwardCanary = 'authunt-log.example';
     const forwarded = await request(target.url.toString(), {
       timeoutMs: 5000,
-      headers: { 'X-Forwarded-Host': 'authunt-log.example', 'X-Forwarded-For': '127.0.0.1' },
+      headers: { 'X-Forwarded-Host': forwardCanary, 'X-Forwarded-For': '127.0.0.1' },
     });
-    if (forwarded && similarity(forwarded, baseline) < 0.9 && forwarded.status === baseline.status) {
-      log(`[WARN] The response changed when X-Forwarded-* headers were added. This can indicate trust in proxy headers; confirm the security impact manually.`);
+    // A similarity drop alone is noise (ads, timestamps, personalisation).
+    // Only the canary actually appearing in the response proves the origin
+    // trusts the forwarding header.
+    const reflected = !!forwarded &&
+      (forwarded.body.includes(forwardCanary) || forwarded.location.includes(forwardCanary)) &&
+      !baseline.body.includes(forwardCanary);
+    if (reflected) {
+      log(`[WARN] The X-Forwarded-Host canary was reflected by ${target.path}. This can enable host-header injection or cache poisoning; confirm the security impact manually.`);
     }
   }
 
