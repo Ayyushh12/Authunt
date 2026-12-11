@@ -24,6 +24,7 @@ Nothing here is imported by the app at runtime.
 | Deep backup discovery + admin SSO/hints | `90edeff` | `b43ba75` + `dcdeb1b` |
 | 403 deep techniques (proxy/IIS/method case) | `dcdeb1b` | `bae5fc2` |
 | E2E coverage for the deep engines | `bae5fc2` | `7129223` |
+| AI reasoning/schema upgrade (v5) | `0f48e5c` | `ec170d8` |
 
 ## Baseline (403 bypasser & login intruder)
 
@@ -564,6 +565,73 @@ git revert --no-edit e85add8 e09930a f94d386 74325c5
 
 (Revert newest first. The triage/health-endpoint commit is `f94d386`.)
 
+## AI reasoning/schema upgrade (v5)
+
+| Item | Value |
+| --- | --- |
+| Baseline commit | `0f48e5c` — *docs(backup): include auth-scheme evidence in revert guide* |
+| Improvement commit | `ec170d8` — *feat(ai): schema-guided reasoning, grounded triage evidence and 2026 recon prompts* |
+| Verification harness | `scripts/e2e-ai.ts` (84 checks, offline mock Gemini/Groq/400/429 servers) |
+| New shared module | `server/src/lib/ai-schemas.ts` |
+| Upgraded files | `server/src/ai-provider.ts`, `server/src/lib/ai-triage.ts`, `server/src/functions/analyze-results.ts`, `generate-wordlist.ts`, `login-intruder.ts`, `server/src/advanced/fuzzer.ts` |
+
+What this change set adds:
+
+- **Real structured output.** Every AI caller now passes a typed JSON Schema
+  (`TRIAGE_SCHEMA`, `ANALYSIS_SCHEMA`, `WORDLIST_SCHEMA`, `CREDENTIAL_SCHEMA`,
+  `FUZZER_SCHEMA`). Gemini receives `generationConfig.responseSchema` (converted
+  to the supported OpenAPI subset with `propertyOrdering`), Groq receives
+  `response_format.json_schema` with `strict: true` for constrained decoding,
+  and NVIDIA falls back to JSON object mode. Deterministic validators still
+  re-check every field; the schema improves shape, it does not grant trust.
+- **Explicit reasoning budgets.** Callers choose `minimal`/`low`/`medium`/`high`.
+  Gemini 3.x/4.x use `thinkingLevel` (with 3.8/4 normalisation and Pro-only
+  level handling), Gemini 2.5 uses a token budget capped so reasoning cannot
+  consume the whole answer, and Groq GPT-OSS uses `reasoning_effort` plus
+  `include_reasoning: false`. Output budgets include reasoning headroom.
+- **Compatibility retry.** If a provider rejects `responseSchema`,
+  `thinkingLevel` or `json_schema` with HTTP 400/422, the request is retried once
+  in compatibility mode (plain JSON mode, zero/minimal reasoning) before the
+  breaker trips or the next provider is billed.
+- **Retry-After and provider order.** A 429's `Retry-After` now drives both the
+  retry sleep and the breaker cooldown instead of always using 60s. Callers can
+  override provider order (`providers`) and set a deterministic `seed`.
+- **Cache-key isolation.** The response cache now keys on the schema, reasoning
+  level, seed and provider order, so a deeper request can never receive a
+  shallow cached answer.
+- **Grounded triage fields.** Each assessment gains a deterministic CWE mapping,
+  explicit attack preconditions, an adversarial `falsePositiveRisk` with a
+  severity floor, and a verbatim `evidenceQuote` that is accepted only when it
+  appears in the finding's message/evidence. A fabricated quote falls back to
+  the machine text. WARN findings cannot claim low false-positive risk or high
+  confidence.
+- **Scan-analysis guardrails.** Model chains and zero-day hypotheses are dropped
+  unless a validated endpoint or a critical/high sensitive file anchors them.
+  `cmsDetected` must match the fingerprint (fuzzy product-name match), and the
+  explanation/summary are stripped of ungrounded URLs and CVEs.
+- **2026 recon prompts.** Wordlist generation now targets the modern delivery
+  stack (edge/serverless, API gateways, identity providers, feature flags,
+  observability, headless CMS, Kubernetes, AI/LLM proxies) and forbids query
+  strings, hosts, traversal and version-less CVE paths. The fuzzer receives the
+  paths the crawler already proved exist and proposes novel mutations only.
+- **Credential coverage.** Login-intruder AI candidates are merged with (not
+  substituted for) the deterministic default/target-derived/seasons-and-year
+  list, deduplicated and bounded.
+- **Harness growth (44 → 84 checks):** schema contracts, Gemini
+  `responseSchema`/`thinkingLevel`, Groq strict `json_schema`/reasoning effort,
+  cache-key isolation, compat retry after 400, Retry-After cooldown, verified
+  evidence quotes, CWE/preconditions/false-positive fields and the new analysis
+  and credential guardrails.
+
+To revert **only** this AI v5 upgrade after it has been committed:
+
+```powershell
+git revert --no-edit ec170d8
+```
+
+(The frontend redesign and the untracked test files are unrelated to this commit
+and stay untouched.)
+
 To revert everything to the original v4.1 baseline (destructive):
 
 ```powershell
@@ -596,6 +664,11 @@ fullscreen portal) and keeps the calibrated modules intact.
 `git revert e85add8 e09930a f94d386 74325c5` reverts only the AI accuracy layer
 (provider rewrite, sanitizers, grounded triage, provider health, grounded
 callers, AI UI) and keeps all scanner/recon/advanced-engine work intact.
+
+`git revert ec170d8` reverts only the AI v5 reasoning/schema upgrade (structured
+output, reasoning routing, compat retry, Retry-After, cache-key isolation,
+grounded evidence quotes and the sharper recon prompts) and keeps the earlier
+AI accuracy layer intact.
 
 `git revert 7087553 3df4899 2aefa02 3edfcb1` reverts only the payload-corpus
 wiring (corpus data file, JWT/CSRF/rate-limit/cache and WAF/CMS/fuzzer/file
@@ -696,16 +769,19 @@ $env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-recon-accuracy.
 # Advanced engine: 12 modules, false-positive traps + planted true positives (50 checks)
 $env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-advanced-engine.ts
 
-# AI layer: JSON mode, cascade, breaker, cache, sanitizers, grounding (44 checks)
+# AI layer: schemas, reasoning, cascade, breaker, cache, sanitizers, grounding (84 checks)
 $env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-ai.ts
 ```
 
 The AI harness points the provider base URLs at local mock servers and blanks
-the real keys, so it is fully offline. It asserts that JSON mode is requested,
-a failed provider falls through to the next, the breaker skips a cooling
-provider, identical prompts are cached, invented URLs/CVEs/IDs are stripped, a
+the real keys, so it is fully offline. It asserts that schemas and reasoning
+levels are transported correctly, identical prompts are cached, a schema or
+thinking rejection is retried in compatibility mode, `Retry-After` drives the
+cooldown, a failed provider falls through to the next, the breaker skips a
+cooling provider, invented URLs/CVEs/IDs/quotes are stripped or replaced, a
 provider outage degrades to deterministic guidance, and the scan-analysis
-endpoint cannot inflate the risk level, confidence or attack-surface score.
+endpoint cannot inflate the risk level, confidence, attack-surface score, CMS,
+chains or zero-day hypotheses.
 
 An advanced-engine run must find the planted `.env`, `.git/HEAD`,
 `/.azure/credentials`, cache poison, `X-Forwarded-Prefix` poison,
