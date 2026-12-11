@@ -46,6 +46,8 @@ interface ScanResult {
   hasPasswordField?: boolean;
   hasCsrfToken?: boolean;
   hasAuthHeader?: boolean;
+  authProvider?: string;
+  authFlowPreserved?: boolean;
   frameworkHints?: string[];
   matchesBaseline?: boolean;
   confidenceScore?: number;
@@ -649,6 +651,83 @@ function urlIsHomepage(url: string): boolean {
   }
 }
 
+interface AuthProviderHint {
+  provider: string;
+  host: string;
+  evidence: string;
+}
+
+// Recognise the identity provider an admin/login redirect hands off to. This
+// matters for accuracy: "redirects to /login" can be a soft-404 fallback, but
+// "redirects to acme.okta.com with a RelayState for this path" is proof the
+// requested admin route is real.
+function detectAuthProvider(redirectChain: RedirectHop[], ownHost?: string): AuthProviderHint | null {
+  const ownLabel = (ownHost || '').toLowerCase().split('.')[0];
+  for (const hop of redirectChain) {
+    let parsed: URL;
+    try { parsed = new URL(hop.url, 'https://placeholder.local'); } catch { continue; }
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'placeholder.local') continue;
+    const pathAndQuery = `${parsed.pathname}${parsed.search}`;
+    const lowerPath = pathAndQuery.toLowerCase();
+    const label = host.split('.')[0];
+    const isOwnHost = !!ownHost && (host === ownHost.toLowerCase() || label === ownLabel);
+
+    const match = (provider: string, evidence: string): AuthProviderHint => ({ provider, host, evidence });
+
+    if (/(^|\.)okta\.com$/.test(host) || /(^|\.)oktapreview\.com$/.test(host)) return match('Okta', `redirect to ${host}`);
+    if (/(^|\.)auth0\.com$/.test(host)) return match('Auth0', `redirect to ${host}`);
+    if (/(^|\.)onelogin\.com$/.test(host)) return match('OneLogin', `redirect to ${host}`);
+    if (/(^|\.)pingone\.com$/.test(host) || /(^|\.)pingidentity\.com$/.test(host) || /pingfederate/i.test(host)) return match('Ping Identity', `redirect to ${host}`);
+    if (/(^|\.)duosecurity\.com$/.test(host)) return match('Duo', `redirect to ${host}`);
+    if (/(^|\.)jumpcloud\.com$/.test(host)) return match('JumpCloud', `redirect to ${host}`);
+    if (/(^|\.)workos\.com$/.test(host)) return match('WorkOS', `redirect to ${host}`);
+    if (/(^|\.)clerk\.com$/.test(host) || /^clerk\./.test(host)) return match('Clerk', `redirect to ${host}`);
+    if (host === 'login.microsoftonline.com' || host === 'login.windows.net' || host === 'login.microsoft.com' || /\.b2clogin\.com$/.test(host)) {
+      return match('Microsoft Entra ID', `redirect to ${host}`);
+    }
+    if (host === 'accounts.google.com' || host === 'oauth2.googleapis.com') return match('Google Identity', `redirect to ${host}`);
+    if (/(^|\.)amazoncognito\.com$/.test(host)) return match('Amazon Cognito', `redirect to ${host}`);
+    if (host === 'cloudflareaccess.com' || /\.cloudflareaccess\.com$/.test(host)) return match('Cloudflare Access', `redirect to ${host}`);
+    if (/(^|\.)supabase\.co$/.test(host) && lowerPath.includes('/auth/v1/authorize')) return match('Supabase Auth', `redirect to ${host}`);
+    if (host === 'github.com' && lowerPath.startsWith('/login/oauth')) return match('GitHub OAuth', `redirect to ${host}`);
+
+    if (isOwnHost) {
+      if (lowerPath.includes('/cdn-cgi/access/login')) return match('Cloudflare Access', 'edge access login path');
+      if (/\/protocol\/openid-connect\/(auth|authorize)/i.test(lowerPath) || /\/realms\/[^/]+\/protocol\//i.test(lowerPath)) {
+        return match('Keycloak', 'OpenID Connect realm endpoint');
+      }
+      if (lowerPath.includes('/saml') && /(samlrequest|relaystate|sso)/i.test(lowerPath)) return match('SAML SSO', 'SAML request path');
+      if (lowerPath.startsWith('/auth/v1/authorize')) return match('Supabase Auth', 'Supabase authorize path');
+      if (lowerPath.startsWith('/oauth2/authorize')) return match('OAuth2', 'OAuth2 authorize path');
+    }
+  }
+  return null;
+}
+
+// Query parameters that carry the originally requested URL through a login.
+// Their presence (with a non-root value) is evidence the route was preserved.
+const AUTH_RETURN_PARAMS = /[?&](?:redirect_to|redirect_url|returnurl|return_url|returnTo|next|continue|callback|callbackUrl|redirect_uri|relaystate|RelayState|state)=[^&#]+/i;
+
+function hasPreservedAuthReturn(redirectChain: RedirectHop[], ownPath?: string): boolean {
+  for (const hop of redirectChain) {
+    const match = hop.url.match(AUTH_RETURN_PARAMS);
+    if (!match) continue;
+    const raw = match[0];
+    // A return target of "/" or the same generic homepage is not path-specific.
+    if (/(?:=|%3D|%2F)(?:%2F)?(?:&|$)/i.test(raw)) continue;
+    try {
+      const value = decodeURIComponent(raw.split('=').slice(1).join('='));
+      if (!value || value === '/' || value === '/home' || value === '/index') continue;
+      if (ownPath && value.replace(/\/+$/, '') === ownPath.replace(/\/+$/, '')) return true;
+      if (/(?:admin|dashboard|manage|panel|console|backend|account|user|settings|portal)/i.test(value)) return true;
+    } catch {
+      if (/(?:admin|dashboard|manage|panel|console|backend)/i.test(raw)) return true;
+    }
+  }
+  return false;
+}
+
 function isGenericErrorBody(body: string): boolean {
   const lower = body.toLowerCase();
   return (
@@ -865,6 +944,16 @@ function calculateConfidence(
     try { return new URL(result.url || '').hostname; } catch { return ''; }
   })();
   const redirectsToAuth = redirectChain.some(hop => urlIsAuthGate(hop.url, ownHost));
+  const authProvider = detectAuthProvider(redirectChain, ownHost);
+  const authFlowPreserved = hasPreservedAuthReturn(redirectChain, result.path);
+  if (authProvider) {
+    result.authProvider = authProvider.provider;
+    verificationSteps.push(`Step 2a — Identity provider: ${authProvider.provider} (${authProvider.evidence})`);
+  }
+  if (authFlowPreserved) {
+    result.authFlowPreserved = true;
+    verificationSteps.push('Step 2b — Login redirect preserves a return target for this path');
+  }
 
   // Detect homepage redirects — these are NOT admin indicators, they're generic fallbacks
   const redirectsToHomepage = redirectChain.some(hop => {
@@ -1192,6 +1281,36 @@ function calculateConfidence(
     category = 'auth';
   }
 
+  // Identity-provider redirects are strong, path-specific evidence: a generic
+  // soft-404 would not hand off to Okta/Entra/Keycloak with this path in tow.
+  if (authProvider) {
+    score += 12;
+    reasons.push(`SSO redirect via ${authProvider.provider}`);
+    category = 'auth';
+    if (classification === 'POSSIBLE_ENDPOINT' || classification === 'VERIFIED_ADMIN') {
+      classification = 'PROTECTED_RESOURCE';
+    }
+    verificationSteps.push(`Step 6f — SSO handoff to ${authProvider.provider}: requested route is access-controlled`);
+  }
+  if (authFlowPreserved) {
+    score += 12;
+    reasons.push('Login redirect preserves this path as return target');
+    if (classification === 'POSSIBLE_ENDPOINT') classification = 'PROTECTED_RESOURCE';
+  }
+
+  // Registration / password-reset-only screens are not admin surfaces. They
+  // often contain the words "login" and "account" and used to inflate score.
+  const isRegistrationOrResetOnly =
+    !loginIndicators.hasPasswordField &&
+    /<form[^>]*action\s*=\s*["'][^"']*(?:register|signup|sign-up|reset|forgot|recover)/i.test(html) &&
+    !/<form[^>]*action\s*=\s*["'][^"']*(?:login|signin|sign-in|session|auth)/i.test(html);
+
+  if (isRegistrationOrResetOnly) {
+    score = Math.min(score, 35);
+    category = 'info';
+    verificationSteps.push('Step 6g — Registration/password-reset form only (not an admin login)');
+  }
+
   // Title analysis
   if (result.title) {
     const adminTitleKeywords = ['admin', 'login', 'dashboard', 'panel', 'control', 'manage', 'cms', 'sign in', 'log in'];
@@ -1212,6 +1331,8 @@ function calculateConfidence(
     finalStatus === 403,
     result.frameworkHints && result.frameworkHints.length > 0,
     result.hasAuthHeader,
+    !!authProvider,
+    authFlowPreserved,
     redirectsToAuth && !catchAllAuth,
     has303,
     (scanMode !== 'admin') && /<title[^>]*>\s*index of\s*\//i.test(html),
@@ -1400,6 +1521,89 @@ async function scanPath(
   }
 }
 
+// ── Admin hint collection ────────────────────────────────────────────────
+// robots.txt, sitemap.xml and the homepage frequently advertise admin/login
+// routes that no wordlist guesses (custom back-office prefixes, SSO entry
+// points, CMS slugs). Collect them locally so the admin scanner is useful even
+// when the caller has not run the deep-intel crawler.
+const ADMIN_HINT_RE = /(?:^|[\/._-])(admin|administrator|adminpanel|admin-panel|admin_panel|manage|manager|management|panel|console|backend|back-office|backoffice|dashboard|controlpanel|control-panel|cms|staff|portal|webadmin|siteadmin|moderator|login|signin|sign-in|auth|sso|account)(?:[\/._-]|$)/i;
+const STATIC_ASSET_RE = /\.(?:css|js|mjs|cjs|map|png|jpe?g|gif|svg|webp|avif|ico|woff2?|ttf|eot|mp4|webm|mp3|wav|pdf|zip|gz|tar|rar|7z)$/i;
+
+function normalizeHintPath(raw: string, domain: string): string | null {
+  try {
+    // `domain` may carry a port (127.0.0.1:5121). Compare hosts, not hostnames,
+    // so hint collection also works for local/staging targets.
+    const own = new URL(`https://${domain}`);
+    const parsed = new URL(raw, own);
+    if (parsed.host.toLowerCase() !== own.host.toLowerCase()) {
+      // Same registrable domain sub-paths are fine; external hosts are not.
+      const base = own.hostname.toLowerCase().split('.').slice(-2).join('.');
+      if (!parsed.hostname.toLowerCase().endsWith(base)) return null;
+    }
+    let path = parsed.pathname;
+    if (!path.startsWith('/')) path = `/${path}`;
+    if (path.length > 200) return null;
+    if (STATIC_ASSET_RE.test(path)) return null;
+    if (!ADMIN_HINT_RE.test(path)) return null;
+    // Skip the generic auth drop-off that every site has via links; those are
+    // already in the wordlist and would just cost a probe.
+    if (/^\/(?:login|signin|sign-in|auth|sso)\/?$/i.test(path)) return null;
+    return path;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchHintText(domain: string, path: string): Promise<string> {
+  for (const scheme of ['https', 'http'] as const) {
+    try {
+      const res = await fetch(`${scheme}://${domain}${path}`, {
+        method: 'GET',
+        redirect: 'follow',
+        signal: AbortSignal.timeout(4000),
+        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; AuthHunt/1.0)', 'Accept': 'text/html,application/xml,text/plain,*/*' },
+      });
+      if (!res.ok) continue;
+      const text = await res.text();
+      return text.slice(0, 400_000);
+    } catch { /* try next scheme */ }
+  }
+  return '';
+}
+
+async function collectAdminHints(domain: string): Promise<string[]> {
+  const [robots, sitemap, home] = await Promise.all([
+    fetchHintText(domain, '/robots.txt'),
+    fetchHintText(domain, '/sitemap.xml'),
+    fetchHintText(domain, '/'),
+  ]);
+
+  const hints = new Set<string>();
+  const add = (raw: string) => {
+    const path = normalizeHintPath(raw, domain);
+    if (path && hints.size < 60) hints.add(path);
+  };
+
+  for (const line of robots.split(/\r?\n/)) {
+    const match = line.match(/^\s*(?:Allow|Disallow)\s*:\s*(\/\S*)/i);
+    if (match) add(match[1]);
+  }
+
+  for (const match of sitemap.matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/gi)) {
+    add(match[1]);
+  }
+
+  // Links, forms and JS string literals on the homepage.
+  for (const match of home.matchAll(/(?:href|src|action)\s*=\s*["']([^"'#]+)["']/gi)) {
+    add(match[1]);
+  }
+  for (const match of home.matchAll(/["'](\/(?:[A-Za-z0-9._~-]+\/){0,4}(?:admin|administrator|dashboard|manage|manager|panel|console|backend|backoffice|cms|staff|portal|login|signin|auth|sso|account)(?:\/[A-Za-z0-9._~-]+){0,3}\/?)["']/gi)) {
+    add(match[1]);
+  }
+
+  return [...hints].slice(0, 40);
+}
+
 export const handler = async (req: Request): Promise<Response> => {
   if (req.method === 'OPTIONS') {
     return new Response(null, { headers: corsHeaders });
@@ -1432,6 +1636,24 @@ export const handler = async (req: Request): Promise<Response> => {
 
     console.log(`[AuthHunt] Scanning ${normalizedPaths.length}/${paths.length} paths on ${domain} (source: ${source || 'ai'}, mode: ${scanMode || 'both'})`);
 
+    // Pull admin/login routes the site itself advertises (robots, sitemap,
+    // homepage links/JS). Scan them separately so their results are labelled
+    // as intel-sourced.
+    const hintPaths: string[] = [];
+    if (scanMode !== 'files') {
+      try {
+        for (const hint of await collectAdminHints(domain)) {
+          const key = hint.replace(/\/+$/, '').toLowerCase() || '/';
+          if (seenInput.has(key)) continue;
+          seenInput.add(key);
+          hintPaths.push(hint);
+        }
+        if (hintPaths.length > 0) {
+          console.log(`[AuthHunt] Admin hints discovered: ${hintPaths.length} (${hintPaths.slice(0, 6).join(', ')}${hintPaths.length > 6 ? '…' : ''})`);
+        }
+      } catch { /* hint collection is best-effort */ }
+    }
+
     const results: ScanResult[] = [];
     const batchSize = 30; // High concurrency for industry level speed
 
@@ -1439,6 +1661,14 @@ export const handler = async (req: Request): Promise<Response> => {
       const batch = normalizedPaths.slice(i, i + batchSize);
       const batchResults = await Promise.all(
         batch.map(path => scanPath(domain, path, baseline || null, source || 'ai', scanMode || 'both'))
+      );
+      results.push(...batchResults);
+    }
+
+    for (let i = 0; i < hintPaths.length; i += batchSize) {
+      const batch = hintPaths.slice(i, i + batchSize);
+      const batchResults = await Promise.all(
+        batch.map(path => scanPath(domain, path, baseline || null, 'intel', scanMode || 'both'))
       );
       results.push(...batchResults);
     }
