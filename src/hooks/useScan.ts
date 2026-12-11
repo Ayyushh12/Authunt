@@ -614,6 +614,7 @@ export function useScan() {
         // Feed the crawl output into the file scanner. These are paths the site
         // itself exposed (sitemap, robots, links, JS, comments) plus generated
         // backup/config variants — far higher signal than a generic wordlist.
+        let discoveredSitePaths: string[] = [];
         if (deepIntel) {
           const siteDiscovered = [
             ...(deepIntel.fileCandidates || []),
@@ -622,6 +623,7 @@ export function useScan() {
             ...(deepIntel.discoveredPaths || []).filter(p => !/\.(?:css|js|mjs|png|jpe?g|gif|svg|webp|avif|ico|woff2?|ttf|eot|map|mp4|webm|mp3|wav)$/i.test(p)),
           ];
           const uniqueDiscovered = [...new Set(siteDiscovered)].slice(0, 400);
+          discoveredSitePaths = uniqueDiscovered;
           if (uniqueDiscovered.length > 0) {
             additionalPaths.push(...uniqueDiscovered);
             addLog(`[CRAWL] ${uniqueDiscovered.length} site-discovered paths added to file scan`, 'intel');
@@ -633,7 +635,7 @@ export function useScan() {
             const response = await fetch('/api/scan-sensitive-files', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ domain: normalizedDomain, additionalPaths }),
+              body: JSON.stringify({ domain: normalizedDomain, additionalPaths, discoveredPaths: discoveredSitePaths }),
               signal: abortControllerRef.current?.signal,
             });
 

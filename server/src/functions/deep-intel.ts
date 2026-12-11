@@ -1,5 +1,7 @@
 
 
+import { generateBackupVariantsForPaths } from '../lib/backup-discovery.js';
+
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'authorization, content-type',
@@ -329,39 +331,11 @@ async function fetchText(url: string, timeoutMs: number = 9000): Promise<string 
   return null;
 }
 
-// Generate backup/config file variants
-function generateBackupVariants(foundPaths: string[]): string[] {
-  const variants: string[] = [];
-  const extensions = ['.bak', '.old', '.backup', '.orig', '~', '.swp', '.save', '.tmp'];
-  const backupExtensions = ['.zip', '.tar.gz', '.tar', '.gz', '.sql', '.sql.gz'];
-
-  for (const path of foundPaths) {
-    // Skip if already a backup file
-    if (extensions.some(e => path.includes(e))) continue;
-
-    const pathParts = path.split('/');
-    const filename = pathParts[pathParts.length - 1];
-    const dir = pathParts.slice(0, -1).join('/');
-
-    // Generate backup extensions
-    for (const ext of extensions) {
-      variants.push(`${path}${ext}`);
-      if (filename.includes('.')) {
-        const [name, fileExt] = filename.split('.');
-        variants.push(`${dir}/${name}${ext}.${fileExt}`);
-      }
-    }
-
-    // Generate directory-level backups
-    if (dir) {
-      for (const ext of backupExtensions) {
-        const dirName = pathParts[pathParts.length - 2] || 'backup';
-        variants.push(`${dir}/${dirName}${ext}`);
-      }
-    }
-  }
-
-  return [...new Set(variants)];
+// Generate backup/config file variants. Delegated to the shared backup finder
+// so the crawler, the wordlist and the sensitive scan agree on what a backup
+// name looks like (suffix swaps, extension swaps, editor swap files, archives).
+function generateBackupVariants(foundPaths: string[], domain?: string): string[] {
+  return generateBackupVariantsForPaths(foundPaths, domain, 400);
 }
 
 // Generate config file variants
@@ -657,7 +631,10 @@ export const handler = async (req: Request): Promise<Response> => {
 
     // LAYER 3: Generate backup variants for validated paths
     if (validatedPaths && validatedPaths.length > 0) {
-      result.backupVariants = generateBackupVariants(validatedPaths);
+      result.backupVariants = generateBackupVariants(
+        [...validatedPaths, ...result.fileCandidates],
+        domain,
+      );
     }
 
     // Generate config file variants

@@ -2,6 +2,7 @@
 
 import { EXTRA_SENSITIVE_PATHS } from '../lib/recon-data.js';
 import { CORPUS_DISCOVERY_PATHS } from '../lib/payload-corpus.js';
+import { generateBackupPaths, isAdminSurface } from '../lib/backup-discovery.js';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -217,10 +218,8 @@ const sensitiveFilePaths: Array<{
     { path: '/info.php', category: 'source', severity: 'high' },
     { path: '/test.php', category: 'source', severity: 'low' },
     { path: '/debug.php', category: 'source', severity: 'medium' },
-    { path: '/adminer.php', category: 'source', severity: 'critical' },
-    { path: '/phpmyadmin/', category: 'source', severity: 'critical' },
-    { path: '/pma/', category: 'source', severity: 'critical' },
-    { path: '/adminer/', category: 'source', severity: 'critical' },
+    // Admin panels / database GUIs (/admin/, /phpmyadmin/, /pma/, /adminer/)
+    // are handled by the admin finder, not the sensitive-file scan.
 
     // Source maps (full source code exposure)
     { path: '/main.js.map', category: 'source', severity: 'high' },
@@ -306,7 +305,6 @@ const sensitiveFilePaths: Array<{
     // ═══ STRAPI / HEADLESS CMS ═══
     // ══════════════════════════════════════════════════════════════
     { path: '/_strapi/', category: 'leak', severity: 'high' },
-    { path: '/admin/', category: 'leak', severity: 'high' },
     { path: '/content-manager/', category: 'leak', severity: 'high' },
     { path: '/api/users', category: 'leak', severity: 'critical', keywords: ['username', 'email'] },
 
@@ -1166,7 +1164,7 @@ export const handler = async (req: Request): Promise<Response> => {
   }
 
   try {
-    const { domain, customPaths, additionalPaths } = await req.json();
+    const { domain, customPaths, additionalPaths, discoveredPaths } = await req.json();
 
     if (!domain) {
       return new Response(
@@ -1285,7 +1283,7 @@ export const handler = async (req: Request): Promise<Response> => {
             { path: `/old/${domainName}.zip`, category: 'backup', severity: 'high', minSize: 1000 },
           ];
 
-          let pathsToScan = [
+          let pathsToScan: typeof sensitiveFilePaths = [
             ...sensitiveFilePaths,
             ...EXTRA_SENSITIVE_PATHS.map(p => ({
               path: p.path,
@@ -1305,8 +1303,34 @@ export const handler = async (req: Request): Promise<Response> => {
             ...dynamicPaths,
           ];
 
+          // ── Backup-finder expansion ──
+          // Real backup discovery is name-aware: every concrete asset the crawl
+          // already proved exists gets its own suffix/extension/editor-swap
+          // variants, plus whole-directory archives. This is what separates a
+          // backup finder from a static "top 100 backup names" list.
+          const derivedBackups = generateBackupPaths({
+            domain,
+            discoveredPaths: [
+              ...(Array.isArray(discoveredPaths) ? discoveredPaths : []),
+              ...(Array.isArray(customPaths) ? customPaths : []),
+            ],
+            extraNames: [domainName, domainFull],
+            limit: 900,
+          });
+          for (const generated of derivedBackups) {
+            pathsToScan.push({
+              path: generated.path,
+              category: generated.category,
+              severity: generated.severity,
+              keywords: generated.keywords,
+              minSize: generated.minSize,
+            });
+          }
+
           const seenPaths = new Set<string>();
           pathsToScan = pathsToScan.filter(p => {
+            // Admin/login surfaces are the admin finder's job.
+            if (isAdminSurface(p.path)) return false;
             if (seenPaths.has(p.path)) return false;
             seenPaths.add(p.path);
             return true;
@@ -1314,7 +1338,7 @@ export const handler = async (req: Request): Promise<Response> => {
 
           if (customPaths && Array.isArray(customPaths)) {
             customPaths.forEach((path: string) => {
-              if (!seenPaths.has(path)) {
+              if (!isAdminSurface(path) && !seenPaths.has(path)) {
                 seenPaths.add(path);
                 pathsToScan.push({ path, category: 'backup', severity: 'medium' });
               }
@@ -1323,28 +1347,27 @@ export const handler = async (req: Request): Promise<Response> => {
 
           if (additionalPaths && Array.isArray(additionalPaths)) {
             additionalPaths.forEach((path: string) => {
-              if (!seenPaths.has(path)) {
-                seenPaths.add(path);
-                let category: SensitiveFileResult['category'] = 'leak';
-                let severity: SensitiveFileResult['severity'] = 'medium';
+              if (isAdminSurface(path) || seenPaths.has(path)) return;
+              seenPaths.add(path);
+              let category: SensitiveFileResult['category'] = 'leak';
+              let severity: SensitiveFileResult['severity'] = 'medium';
 
-                const lowerPath = path.toLowerCase();
-                if (lowerPath.includes('.sql') || lowerPath.includes('.db') || lowerPath.includes('.sqlite')) {
-                  category = 'database'; severity = 'critical';
-                } else if (lowerPath.includes('.log')) {
-                  category = 'log'; severity = 'medium';
-                } else if (lowerPath.includes('.bak') || lowerPath.includes('.old') || lowerPath.includes('.zip') || lowerPath.includes('.tar')) {
-                  category = 'backup'; severity = 'high';
-                } else if (lowerPath.includes('.env') || lowerPath.includes('config') || lowerPath.includes('credential')) {
-                  category = 'credentials'; severity = 'critical';
-                } else if (lowerPath.includes('.git')) {
-                  category = 'git'; severity = 'high';
-                } else if (lowerPath.includes('cgi') || lowerPath.includes('.cgi')) {
-                  category = 'cgi'; severity = 'medium';
-                }
-
-                pathsToScan.push({ path, category, severity });
+              const lowerPath = path.toLowerCase();
+              if (lowerPath.includes('.sql') || lowerPath.includes('.db') || lowerPath.includes('.sqlite')) {
+                category = 'database'; severity = 'critical';
+              } else if (lowerPath.includes('.log')) {
+                category = 'log'; severity = 'medium';
+              } else if (lowerPath.includes('.bak') || lowerPath.includes('.old') || lowerPath.includes('.zip') || lowerPath.includes('.tar')) {
+                category = 'backup'; severity = 'high';
+              } else if (lowerPath.includes('.env') || lowerPath.includes('config') || lowerPath.includes('credential')) {
+                category = 'credentials'; severity = 'critical';
+              } else if (lowerPath.includes('.git')) {
+                category = 'git'; severity = 'high';
+              } else if (lowerPath.includes('cgi') || lowerPath.includes('.cgi')) {
+                category = 'cgi'; severity = 'medium';
               }
+
+              pathsToScan.push({ path, category, severity });
             });
           }
 
