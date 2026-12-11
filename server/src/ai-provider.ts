@@ -1,25 +1,31 @@
-// ─── AuthHunt AI Provider v4.2 — Multi-Model Cascade ───
+// ─── AuthHunt AI Provider v5.0 — Schema-Aware Multi-Model Cascade ───
 // Priority: 1) Gemini (fast, free) → 2) Groq (large context) → 3) NVIDIA NIM
 //
 // Accuracy-critical design notes:
-// - Structured callers opt into `json: true`, so providers are asked for raw
-//   JSON (Gemini responseMimeType / OpenAI-compatible response_format).
-// - Gemini 3.x models spend output budget on hidden "thinking"; we disable it
-//   for structured tasks. Without this, a 64-token request returns `{"ok"`
-//   and every downstream JSON parser fails. That was a real bug.
-// - A provider that returns invalid JSON is not accepted when the caller
-//   requires JSON; the cascade tries the next provider instead.
-// - Provider health is remembered (circuit breaker), so a dead key cannot add
-//   its full timeout to every request.
+// - Structured callers pass a real JSON Schema (`jsonSchema`). Gemini gets
+//   `generationConfig.responseSchema`, Groq gets `response_format.json_schema`
+//   (strict constrained decoding where supported), NVIDIA gets JSON object
+//   mode. A provider that returns invalid JSON is still rejected.
+// - Reasoning is explicit. Fast extraction uses `minimal`; triage uses
+//   `medium`/`high`. Gemini 3.x/4.x use `thinkingLevel`; Gemini 2.5 uses
+//   `thinkingBudget`. Thought tokens can consume the output budget, so the
+//   provider adds headroom instead of letting a valid answer truncate.
+// - Some registries lag behind the API. If a provider rejects a thinking or
+//   schema field with HTTP 400, the request is retried once in compatibility
+//   mode (plain JSON + minimal reasoning) instead of failing the whole scan.
+// - Provider health is remembered (circuit breaker) and honors Retry-After.
 // - Identical prompts are cached briefly and in-flight duplicates share one
 //   request. Scan flows repeatedly ask for the same analysis.
 
 import { createHash } from 'crypto';
+import type { AIJsonSchema } from './lib/ai-schemas.js';
 
 interface AIMessage {
     role: 'system' | 'user' | 'assistant';
     content: string;
 }
+
+type AIReasoningLevel = 'minimal' | 'low' | 'medium' | 'high';
 
 interface AIRequest {
     purpose: string;
@@ -30,6 +36,20 @@ interface AIRequest {
     overallMs?: number;
     /** Ask the provider for machine-readable JSON. */
     json?: boolean;
+    /**
+     * Optional JSON Schema. When present, providers that support structured
+     * output receive it. Defaults to `json: true`.
+     */
+    jsonSchema?: AIJsonSchema;
+    /**
+     * Reasoning budget. Defaults to `minimal` for JSON extraction and
+     * `medium` for prose. Callers doing triage should pass `medium`/`high`.
+     */
+    reasoning?: AIReasoningLevel;
+    /** Deterministic sampling seed (used by Groq/NVIDIA). */
+    seed?: number;
+    /** Optional provider order override, e.g. ['groq','gemini','nvidia']. */
+    providers?: Array<'gemini' | 'groq' | 'nvidia'>;
     /** Set false to bypass the response cache (default: cache). */
     cache?: boolean;
     /** Cache lifetime in ms (default: 10 minutes). */
@@ -57,6 +77,10 @@ interface AIResponse {
     jsonValid?: boolean;
     /** True when the provider stopped because it hit the token limit. */
     truncated?: boolean;
+    /** Reasoning budget requested for this call. */
+    reasoning?: AIReasoningLevel;
+    /** True when the provider accepted the caller's JSON Schema. */
+    schemaApplied?: boolean;
     /** Human-readable reason when success is false. */
     error?: string;
 }
@@ -236,7 +260,13 @@ interface CacheEntry {
 const responseCache = new Map<string, CacheEntry>();
 const inFlight = new Map<string, Promise<AIResponse>>();
 
-function cacheKeyFor(req: AIRequest, messages: AIMessage[], json: boolean, temperature: number): string {
+function cacheKeyFor(
+    req: AIRequest,
+    messages: AIMessage[],
+    json: boolean,
+    temperature: number,
+    reasoning: AIReasoningLevel,
+): string {
     const keyPrints = [
         req.apiKeys?.gemini ?? env('GEMINI_API_KEY') ?? '',
         req.apiKeys?.groq ?? env('GROQ_API_KEY') ?? '',
@@ -249,6 +279,10 @@ function cacheKeyFor(req: AIRequest, messages: AIMessage[], json: boolean, tempe
             messages,
             json,
             temperature,
+            reasoning,
+            seed: req.seed ?? null,
+            schema: req.jsonSchema ? { name: req.jsonSchema.name, schema: req.jsonSchema.schema, strict: !!req.jsonSchema.strict } : null,
+            providers: req.providers ?? null,
             maxTokens: req.maxTokens ?? 2048,
             models: [modelFor('gemini'), modelFor('groq'), modelFor('nvidia')],
             keys: keyPrints,
@@ -326,16 +360,32 @@ class ProviderError extends Error {
     status?: number;
     cooldownMs: number;
     retryable: boolean;
-    constructor(message: string, options: { status?: number; cooldownMs?: number; retryable?: boolean } = {}) {
+    retryAfterMs?: number;
+    constructor(message: string, options: { status?: number; cooldownMs?: number; retryable?: boolean; retryAfterMs?: number } = {}) {
         super(message);
         this.name = 'ProviderError';
         this.status = options.status;
         this.cooldownMs = options.cooldownMs ?? 0;
         this.retryable = options.retryable ?? false;
+        this.retryAfterMs = options.retryAfterMs;
     }
 }
 
-function failureForStatus(status: number, body: string): ProviderError {
+function retryAfterMs(resp: Response): number | undefined {
+    const raw = resp.headers?.get?.('retry-after');
+    if (!raw) return undefined;
+    const seconds = Number(raw);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+        return Math.min(5 * 60 * 1000, Math.round(seconds * 1000));
+    }
+    const date = Date.parse(raw);
+    if (Number.isFinite(date)) {
+        return Math.max(0, Math.min(5 * 60 * 1000, date - Date.now()));
+    }
+    return undefined;
+}
+
+function failureForStatus(status: number, body: string, retryMs?: number): ProviderError {
     const short = body.slice(0, 180).replace(/\s+/g, ' ');
     if (status === 401 || status === 403) {
         return new ProviderError(`auth rejected (HTTP ${status})`, { status, cooldownMs: 10 * 60 * 1000 });
@@ -344,7 +394,12 @@ function failureForStatus(status: number, body: string): ProviderError {
         return new ProviderError(`model or endpoint missing (HTTP 404)`, { status, cooldownMs: 5 * 60 * 1000 });
     }
     if (status === 429) {
-        return new ProviderError(`rate limited (HTTP 429)`, { status, cooldownMs: 60 * 1000, retryable: true });
+        return new ProviderError(`rate limited (HTTP 429)`, {
+            status,
+            cooldownMs: retryMs ?? 60 * 1000,
+            retryable: true,
+            retryAfterMs: retryMs,
+        });
     }
     if (status >= 500) {
         return new ProviderError(`upstream error (HTTP ${status}) ${short}`, { status, cooldownMs: 30 * 1000, retryable: true });
@@ -363,6 +418,82 @@ async function readResponseBody(resp: Response): Promise<string> {
     }
 }
 
+// ── Reasoning / schema helpers ──
+
+function resolveReasoning(req: AIRequest, json: boolean): AIReasoningLevel {
+    if (req.reasoning) return req.reasoning;
+    return json ? 'minimal' : 'medium';
+}
+
+/** Extra output budget so reasoning tokens cannot truncate the answer. */
+function thinkingHeadroom(reasoning: AIReasoningLevel, json: boolean): number {
+    if (reasoning === 'high') return 4096;
+    if (reasoning === 'medium') return json ? 1536 : 2048;
+    return json ? 256 : 384;
+}
+
+function normalizeThinkingLevel(model: string, reasoning: AIReasoningLevel): 'minimal' | 'low' | 'medium' | 'high' {
+    let level: 'minimal' | 'low' | 'medium' | 'high' = reasoning;
+    // Gemini 4 and 3.8 do not accept `minimal`.
+    if (level === 'minimal' && /gemini-(?:4|3\.8)/i.test(model)) level = 'low';
+    // These models support low/high but not medium.
+    if (level === 'medium' && /gemini-(?:3-pro-preview|3\.1-pro)/i.test(model)) level = 'high';
+    return level;
+}
+
+function geminiThinkingConfig(model: string, reasoning: AIReasoningLevel, maxOutputTokens: number): Record<string, any> {
+    if (/gemini-2\.5/i.test(model)) {
+        const desired = reasoning === 'minimal' ? 0
+            : reasoning === 'low' ? 1024
+                : reasoning === 'medium' ? 8192
+                    : 24576;
+        // On 2.5 models the thinking budget counts against maxOutputTokens.
+        // Keep room for the actual answer instead of letting reasoning consume
+        // the whole reply and truncating the JSON.
+        const reserveForAnswer = Math.max(512, Math.min(2048, Math.floor(maxOutputTokens * 0.25)));
+        const budget = Math.min(desired, Math.max(0, maxOutputTokens - reserveForAnswer));
+        return { thinkingBudget: budget };
+    }
+    // Unknown/legacy names keep the historical behaviour: a zero budget is
+    // widely accepted and prevents silent truncation of tiny JSON replies.
+    if (!/gemini-(?:3|4)/i.test(model)) return { thinkingBudget: 0 };
+    return { thinkingLevel: normalizeThinkingLevel(model, reasoning) };
+}
+
+/**
+ * Convert a standard JSON Schema into the OpenAPI subset Gemini accepts.
+ * Unknown keywords are dropped rather than sent as an invalid schema.
+ */
+function toGeminiSchema(value: any): any {
+    if (!value || typeof value !== 'object') return value;
+    if (Array.isArray(value)) return value.map(toGeminiSchema);
+
+    const out: Record<string, any> = {};
+    const allowed = new Set([
+        'type', 'format', 'description', 'enum', 'items', 'properties',
+        'required', 'nullable', 'anyOf', 'minimum', 'maximum', 'pattern',
+    ]);
+    for (const [key, inner] of Object.entries(value)) {
+        if (!allowed.has(key)) continue;
+        if (key === 'properties' && inner && typeof inner === 'object') {
+            const properties: Record<string, any> = {};
+            for (const [name, schema] of Object.entries(inner as Record<string, any>)) {
+                properties[name] = toGeminiSchema(schema);
+            }
+            out.properties = properties;
+        } else if (key === 'items' || key === 'anyOf') {
+            out[key] = toGeminiSchema(inner);
+        } else {
+            out[key] = inner;
+        }
+    }
+    // Gemini follows propertyOrdering better than raw insertion order.
+    if (out.type === 'object' && out.properties && typeof out.properties === 'object') {
+        out.propertyOrdering = Object.keys(out.properties);
+    }
+    return out;
+}
+
 // ── Provider 1: Google Gemini ──
 async function tryGemini(
     messages: AIMessage[],
@@ -370,7 +501,10 @@ async function tryGemini(
     temperature: number,
     json: boolean,
     timeoutMs: number,
-    apiKey?: string,
+    apiKey: string | undefined,
+    reasoning: AIReasoningLevel,
+    schema: AIJsonSchema | undefined,
+    compat: boolean,
 ): Promise<AIResponse> {
     const key = apiKey || env('GEMINI_API_KEY');
     if (!key || key.length < 10) throw new ProviderError('not configured', { cooldownMs: 0 });
@@ -382,17 +516,21 @@ async function tryGemini(
         .map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] }));
 
     const generationConfig: Record<string, any> = {
-        maxOutputTokens: Math.min(MAX_TOKENS_LIMIT, maxTokens + (json ? 256 : 384)),
+        maxOutputTokens: Math.min(MAX_TOKENS_LIMIT, maxTokens + thinkingHeadroom(reasoning, json)),
         temperature,
+        candidateCount: 1,
     };
     if (json) {
         generationConfig.responseMimeType = 'application/json';
     }
-    // Disable hidden thinking for structured tasks. It consumes output budget
-    // and is the reason tiny JSON requests were being truncated.
-    if (json || /gemini-(2\.5|3)/i.test(model)) {
-        generationConfig.thinkingConfig = { thinkingBudget: 0 };
+    if (json && schema && !compat) {
+        generationConfig.responseSchema = toGeminiSchema(schema.schema);
     }
+    // Reasoning is explicit: minimal for extraction, medium/high for triage.
+    // `compat` mode keeps the request shape accepted by older registries.
+    generationConfig.thinkingConfig = compat
+        ? { thinkingBudget: 0 }
+        : geminiThinkingConfig(model, reasoning, generationConfig.maxOutputTokens);
 
     const body: Record<string, any> = {
         contents,
@@ -421,7 +559,7 @@ async function tryGemini(
     );
 
     if (!resp.ok) {
-        throw failureForStatus(resp.status, await readResponseBody(resp));
+        throw failureForStatus(resp.status, await readResponseBody(resp), retryAfterMs(resp));
     }
 
     const data: any = await resp.json().catch(() => ({}));
@@ -440,6 +578,8 @@ async function tryGemini(
         model,
         provider: 'Google Gemini',
         latencyMs,
+        reasoning,
+        schemaApplied: !!(json && schema && !compat),
         truncated: candidate?.finishReason === 'MAX_TOKENS',
     };
 }
@@ -451,13 +591,17 @@ async function tryGroq(
     temperature: number,
     json: boolean,
     timeoutMs: number,
-    apiKey?: string,
+    apiKey: string | undefined,
+    reasoning: AIReasoningLevel,
+    schema: AIJsonSchema | undefined,
+    compat: boolean,
+    seed?: number,
 ): Promise<AIResponse> {
     const key = apiKey || env('GROQ_API_KEY');
     if (!key || key.length < 10) throw new ProviderError('not configured', { cooldownMs: 0 });
 
     const model = modelFor('groq');
-    const reasoningModel = /gpt-oss/i.test(model);
+    const reasoningModel = /gpt-oss|qwen3\.8|muse-spark/i.test(model);
 
     // OpenAI JSON mode requires the word "JSON" somewhere in the prompt.
     const hasJsonWord = messages.some(m => /json/i.test(m.content));
@@ -470,11 +614,30 @@ async function tryGroq(
         model,
         messages: outbound.map(m => ({ role: m.role, content: m.content })),
         // Reasoning tokens count against max_tokens, so add headroom.
-        max_tokens: Math.min(MAX_TOKENS_LIMIT, maxTokens + (reasoningModel ? 512 : 0)),
+        max_tokens: Math.min(MAX_TOKENS_LIMIT, maxTokens + thinkingHeadroom(reasoning, json)),
         temperature,
     };
-    if (json) body.response_format = { type: 'json_object' };
-    if (reasoningModel) body.reasoning_effort = 'low';
+    if (typeof seed === 'number' && Number.isFinite(seed)) body.seed = Math.round(seed);
+    if (json) {
+        if (schema && !compat) {
+            body.response_format = {
+                type: 'json_schema',
+                json_schema: {
+                    name: schema.name,
+                    strict: schema.strict === true,
+                    schema: schema.schema,
+                },
+            };
+        } else {
+            body.response_format = { type: 'json_object' };
+        }
+    }
+    if (reasoningModel) {
+        body.reasoning_effort = compat ? 'low' : (reasoning === 'minimal' ? 'low' : reasoning);
+        // GPT-OSS returns reasoning in a side channel by default. Not sending
+        // it back saves output budget without changing the answer.
+        if (!/qwen3\.8|muse-spark/i.test(model)) body.include_reasoning = false;
+    }
 
     const start = Date.now();
     const resp = await fetch(`${baseUrlFor('groq')}/chat/completions`, {
@@ -488,7 +651,7 @@ async function tryGroq(
     });
 
     if (!resp.ok) {
-        throw failureForStatus(resp.status, await readResponseBody(resp));
+        throw failureForStatus(resp.status, await readResponseBody(resp), retryAfterMs(resp));
     }
 
     const data: any = await resp.json().catch(() => ({}));
@@ -503,6 +666,8 @@ async function tryGroq(
         model,
         provider: 'Groq',
         latencyMs,
+        reasoning,
+        schemaApplied: !!(json && schema && !compat),
         truncated: data?.choices?.[0]?.finish_reason === 'length',
     };
 }
@@ -514,7 +679,11 @@ async function tryNvidia(
     temperature: number,
     json: boolean,
     timeoutMs: number,
-    apiKey?: string,
+    apiKey: string | undefined,
+    reasoning: AIReasoningLevel,
+    schema: AIJsonSchema | undefined,
+    compat: boolean,
+    seed?: number,
 ): Promise<AIResponse> {
     const key = apiKey || env('NVIDIA_API_KEY') || env('NVIDIA_NIM_API_KEY');
     if (!key || key.length < 10) throw new ProviderError('not configured', { cooldownMs: 0 });
@@ -523,9 +692,10 @@ async function tryNvidia(
     const body: Record<string, any> = {
         model,
         messages: messages.map(m => ({ role: m.role, content: m.content })),
-        max_tokens: maxTokens,
+        max_tokens: Math.min(MAX_TOKENS_LIMIT, maxTokens + thinkingHeadroom(reasoning, json)),
         temperature,
     };
+    if (typeof seed === 'number' && Number.isFinite(seed)) body.seed = Math.round(seed);
     if (json) body.response_format = { type: 'json_object' };
 
     const start = Date.now();
@@ -541,7 +711,7 @@ async function tryNvidia(
     });
 
     if (!resp.ok) {
-        throw failureForStatus(resp.status, await readResponseBody(resp));
+        throw failureForStatus(resp.status, await readResponseBody(resp), retryAfterMs(resp));
     }
 
     const data: any = await resp.json().catch(() => ({}));
@@ -556,8 +726,16 @@ async function tryNvidia(
         model,
         provider: 'NVIDIA NIM',
         latencyMs,
+        reasoning,
+        // NVIDIA receives JSON object mode, not a typed schema.
+        schemaApplied: false,
         truncated: data?.choices?.[0]?.finish_reason === 'length',
     };
+}
+
+function isSchemaOrThinkingRejection(error: ProviderError): boolean {
+    if (error.status !== 400 && error.status !== 422) return false;
+    return /thinking|responseSchema|response_schema|response_format|json_schema|json schema|reasoning_effort|schema/i.test(error.message);
 }
 
 async function attemptProvider(
@@ -568,26 +746,56 @@ async function attemptProvider(
     temperature: number,
     json: boolean,
     timeoutMs: number,
+    reasoning: AIReasoningLevel,
 ): Promise<AIResponse> {
     const key = keyFor(id, request.apiKeys);
     const fn = id === 'gemini' ? tryGemini : id === 'groq' ? tryGroq : tryNvidia;
 
     let lastError: any;
-    for (let attempt = 0; attempt < 2; attempt++) {
+    let attempt = 0;
+    while (attempt < 2) {
+        // The first attempt may use the schema + requested reasoning. If the
+        // provider rejects that request shape, retry immediately in
+        // compatibility mode (no schema, minimal reasoning) before tripping
+        // the breaker or spending the next provider's budget.
+        const compat = attempt === 1;
         try {
-            return await fn(messages, maxTokens, temperature, json, timeoutMs, key);
+            return await fn(
+                messages,
+                maxTokens,
+                temperature,
+                json,
+                timeoutMs,
+                key,
+                reasoning,
+                request.jsonSchema,
+                compat,
+                request.seed,
+            );
         } catch (error: any) {
             lastError = error;
             const providerError = error instanceof ProviderError
                 ? error
                 : new ProviderError(String(error?.message || error), { cooldownMs: 20 * 1000, retryable: true });
 
+            if (attempt === 0 && isSchemaOrThinkingRejection(providerError)) {
+                console.warn(`[AI] ${id} rejected schema/thinking fields; retrying in compatibility mode`);
+                attempt += 1;
+                continue;
+            }
+
             if (!providerError.retryable || attempt === 1) {
                 throw providerError;
             }
             // Retry budget: never start a retry that cannot finish.
             if (timeoutMs < 2500) throw providerError;
-            await sleep(Math.min(900, timeoutMs / 4) + Math.random() * 250);
+            // Honor the server's Retry-After, but never spend more than a
+            // third of this provider's remaining budget waiting.
+            const backoff = providerError.retryAfterMs !== undefined
+                ? Math.min(providerError.retryAfterMs, timeoutMs / 3)
+                : Math.min(900, timeoutMs / 4) + Math.random() * 250;
+            await sleep(backoff);
+            attempt += 1;
         }
     }
     throw lastError;
@@ -597,14 +805,15 @@ async function attemptProvider(
 export async function callAI(req: AIRequest): Promise<AIResponse> {
     const started = Date.now();
     const messages = sanitizeMessages(req.messages);
-    const json = req.json === true;
+    const json = req.json === true || !!req.jsonSchema;
     const temperature = typeof req.temperature === 'number' ? req.temperature : 0.3;
     const maxTokens = clampTokens(req.maxTokens);
+    const reasoning = resolveReasoning(req, json);
     const overallMs = Math.max(3000, Math.min(120000, req.overallMs ?? DEFAULT_OVERALL_MS));
     const deadline = started + overallMs;
 
     const cacheable = req.cache !== false && temperature <= 0.5;
-    const cacheKey = cacheKeyFor(req, messages, json, temperature);
+    const cacheKey = cacheKeyFor(req, messages, json, temperature, reasoning);
     if (cacheable) {
         const cached = readCache(cacheKey);
         if (cached) {
@@ -614,10 +823,16 @@ export async function callAI(req: AIRequest): Promise<AIResponse> {
         if (pending) return pending;
     }
 
-    console.log(`[AI] Request: ${req.purpose} (${messages.length} messages, json=${json}, maxTokens=${maxTokens})`);
+    console.log(
+        `[AI] Request: ${req.purpose} (${messages.length} messages, json=${json}, reasoning=${reasoning}, ` +
+        `schema=${req.jsonSchema?.name ?? 'none'}, maxTokens=${maxTokens})`,
+    );
 
     const run = async (): Promise<AIResponse> => {
-        const configured = (['gemini', 'groq', 'nvidia'] as ProviderId[]).filter(id => {
+        const order = req.providers && req.providers.length > 0
+            ? [...new Set(req.providers)]
+            : (['gemini', 'groq', 'nvidia'] as ProviderId[]);
+        const configured = order.filter(id => {
             const key = keyFor(id, req.apiKeys);
             return !!key && key.length >= 10;
         });
@@ -656,7 +871,7 @@ export async function callAI(req: AIRequest): Promise<AIResponse> {
 
             try {
                 const result = await withTimeout(
-                    attemptProvider(id, req, messages, maxTokens, temperature, json, attemptMs),
+                    attemptProvider(id, req, messages, maxTokens, temperature, json, attemptMs, reasoning),
                     attemptMs + 500,
                     'attempt timed out',
                 );
@@ -666,6 +881,7 @@ export async function callAI(req: AIRequest): Promise<AIResponse> {
                     ...result,
                     attempts,
                     jsonValid,
+                    reasoning,
                 };
 
                 if (json && !jsonValid) {
@@ -743,6 +959,7 @@ export async function probeProviders(apiKeys?: AIRequest['apiKeys'], timeoutMs =
                 0,
                 true,
                 timeoutMs,
+                'minimal',
             );
             const valid = parseAIJson(result.content) !== null;
             if (!valid) {
@@ -787,4 +1004,4 @@ export function getAIStatus() {
     return { providers, cacheEntries: responseCache.size, inFlight: inFlight.size };
 }
 
-export type { AIMessage, AIRequest, AIResponse };
+export type { AIMessage, AIReasoningLevel, AIRequest, AIResponse };

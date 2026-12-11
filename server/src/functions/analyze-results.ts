@@ -1,6 +1,7 @@
 
 import { callAI, extractJSON } from '../ai-provider.js';
 import { stripUngroundedReferences } from '../lib/ai-sanitize.js';
+import { ANALYSIS_SCHEMA, SECURITY_SYSTEM_PROMPT } from '../lib/ai-schemas.js';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -197,7 +198,36 @@ function sanitizeAnalysis(raw: any, ctx: {
           'Continue periodic monitoring',
         ];
 
-  const recommendations = Array.from(new Set(asStringArray(raw?.securityRecommendations, 8)));
+  const cleanList = (value: unknown, max: number, maxLength: number) =>
+    asStringArray(value, max)
+      .map(item => stripUngroundedReferences(item.slice(0, maxLength), evidenceGrounding))
+      .filter(Boolean);
+
+  const recommendations = Array.from(new Set(cleanList(raw?.securityRecommendations, 8, 220)));
+
+  // Never let the model introduce a CMS that the fingerprint did not detect.
+  const knownTechs = new Set<string>();
+  for (const tech of (ctx.techFingerprint?.technologies || [])) {
+    if (typeof tech === 'string') knownTechs.add(tech.toLowerCase());
+  }
+  for (const tech of (ctx.techFingerprint?.detectedStack || [])) {
+    if (tech && typeof tech.name === 'string') knownTechs.add(tech.name.toLowerCase());
+  }
+  for (const primary of [ctx.techFingerprint?.cms, ctx.techFingerprint?.framework, ctx.techFingerprint?.backend, ctx.techFingerprint?.server]) {
+    if (typeof primary === 'string' && primary) knownTechs.add(primary.toLowerCase());
+  }
+  const fingerprintCms = typeof ctx.techFingerprint?.cms === 'string' && ctx.techFingerprint.cms.trim()
+    ? ctx.techFingerprint.cms.trim()
+    : null;
+  const requestedCms = typeof raw?.cmsDetected === 'string' ? raw.cmsDetected.trim() : '';
+  const normalizedRequestedCms = requestedCms.toLowerCase();
+  const requestedCmsKnown = !!normalizedRequestedCms && [...knownTechs].some(tech =>
+    tech === normalizedRequestedCms
+    || tech.includes(normalizedRequestedCms)
+    || normalizedRequestedCms.includes(tech),
+  );
+  const cmsDetected = fingerprintCms
+    || (requestedCms && requestedCmsKnown ? requestedCms : null);
 
   // Attack-surface score is bounded by evidence, not model optimism.
   const surfaceCeiling = hasCritical ? 100 : hasValidated ? 85 : hasHigh ? 55 : 35;
@@ -206,7 +236,7 @@ function sanitizeAnalysis(raw: any, ctx: {
     surfaceCeiling,
   );
   const explanation = typeof raw?.technicalExplanation === 'string' && raw.technicalExplanation.trim()
-    ? raw.technicalExplanation.trim().slice(0, 4000)
+    ? stripUngroundedReferences(raw.technicalExplanation.trim().slice(0, 4000), evidenceGrounding)
     : (hasValidated
       ? `Validated ${ctx.validatedPaths.length} admin/auth endpoint(s) after filtering false positives.` +
       (hasSensitive ? ` Additionally found ${ctx.sensitiveFiles.length} exposed file(s).` : '')
@@ -215,23 +245,27 @@ function sanitizeAnalysis(raw: any, ctx: {
         : `No admin interfaces or exposed files were confirmed. ${ctx.falsePositiveCount} false positive(s) filtered.`);
 
   const summary = typeof raw?.summary === 'string' && raw.summary.trim()
-    ? raw.summary.trim().slice(0, 800)
+    ? stripUngroundedReferences(raw.summary.trim().slice(0, 800), evidenceGrounding)
     : (hasValidated
       ? `${ctx.validatedPaths.length} validated admin-related endpoint(s) found.`
       : hasSensitive
         ? `${ctx.sensitiveFiles.length} exposed file(s) found (${ctx.criticalFiles.length} critical).`
         : 'No confirmed admin interfaces or exposed files detected.');
 
+  // Chains and hypotheses need at least one concrete anchor. Without it they
+  // are speculation dressed as analysis, so they are dropped.
+  const hasAnchor = hasValidated || hasCritical || hasHigh;
+  const vulnerabilityChains = hasAnchor ? cleanList(raw?.vulnerabilityChains, 6, 300) : [];
+  const zeroDay = hasAnchor ? cleanList(raw?.zeroDay, 6, 300) : [];
+
   return {
     riskLevel,
     confidenceScore,
     attackSurfaceScore,
     mostLikelyAdminUrl,
-    cmsDetected: typeof raw?.cmsDetected === 'string' && raw.cmsDetected.trim()
-      ? raw.cmsDetected.trim()
-      : (ctx.techFingerprint?.cms || null),
-    vulnerabilityChains: asStringArray(raw?.vulnerabilityChains, 6),
-    zeroDay: asStringArray(raw?.zeroDay, 6),
+    cmsDetected,
+    vulnerabilityChains,
+    zeroDay,
     pathInsights,
     securityRecommendations: recommendations.length > 0 ? recommendations : fallbackRecommendations,
     technicalExplanation: explanation,
@@ -358,44 +392,29 @@ DEEP ANALYSIS REQUIREMENTS:
    - Do NOT hallucinate. You must cite evidence.
    - 200 status alone does NOT confirm admin access.
 
-3. WEB SEARCH & DEEP RESEARCH (if available):
-   - Analyze the detected Technology Stack and identify any known CVEs or common misconfigurations associated with them.
+3. CVE / EXTERNAL-KNOWLEDGE DISCIPLINE:
+   - You do not have live web access in this request. Do not claim that you searched the web.
+   - Do not cite a CVE unless the exact affected version AND the CVE identifier both appear in the evidence above. In practice that almost never happens; say "version not confirmed" instead of guessing.
+   - You may name a class of weakness (for example "missing authorization check") without naming a CVE.
 
 4. STRICT GROUNDING RULES (outputs are validated in code):
-   - "mostLikelyAdminUrl" MUST be exactly one of the validated finding URLs above, or null. Never invent a URL.
+   - "mostLikelyAdminUrl" MUST be exactly one of the validated finding URLs above, or an empty string. Never invent a URL.
+   - "cmsDetected" must be a technology that appears in the fingerprint above, or an empty string.
    - If there are 0 validated admin endpoints, do not describe any endpoint as confirmed.
-   - Distinguish "confirmed/exposed" from "exists but protected" (403/401).
-   - CVE RULE: Do not cite a CVE unless the exact affected version appears in the technology evidence above. If the version is unknown, say "version not confirmed" instead.
+   - Distinguish "confirmed/exposed" from "exists but protected" (403/401). A 403 is attack-surface context, not an exposure.
    - "zeroDay" entries are misconfiguration hypotheses, not confirmed vulnerabilities. Label them as hypotheses and never invent a CVE.
+   - "vulnerabilityChains" require at least one validated finding or one critical/high sensitive file. If neither exists, return an empty array.
 
 5. PER-FINDING EXPLANATIONS:
    - "pathInsights" must only reference a path from the validated findings list above. Any other path will be discarded.
    - Explain why the finding matters and give 1-3 concrete verification steps an operator can run.
    - For a protected path, say plainly that it is not a confirmed exposure.
 
-Think silently about the true risk level, discard false positives (like 403s on common dirs) and then respond with ONLY valid JSON matching this schema:
+6. ADVERSARIAL SELF-CHECK (do this silently):
+   - For every claim, ask what benign explanation could produce the same observation (soft-404, generic login page, CDN error, cached static asset).
+   - If the benign explanation is plausible, lower confidenceScore and attackSurfaceScore instead of overstating risk.
 
-{
-  "riskLevel": "LOW|MEDIUM|HIGH|CRITICAL",
-  "confidenceScore": 0-100,
-  "attackSurfaceScore": 0-100,
-  "mostLikelyAdminUrl": "URL or null",
-  "cmsDetected": "detected CMS or null",
-  "vulnerabilityChains": ["chain1 description", "chain2 description"],
-  "zeroDay": ["potential zero-day or misconfiguration finding"],
-  "pathInsights": [
-    {
-      "path": "exact validated path",
-      "whyItMatters": "conditional impact, grounded in the evidence",
-      "verify": ["concrete step 1", "concrete step 2"]
-    }
-  ],
-  "securityRecommendations": ["rec1", "rec2", "rec3"],
-  "technicalExplanation": "detailed technical analysis with evidence citations",
-  "summary": "executive summary",
-  "validatedPaths": ${validatedPaths.length},
-  "falsePositivesFiltered": ${falsePositiveCount}
-}`;
+Respond with only the JSON object required by the schema. Use an empty string for unknown text fields and an empty array when a list has no grounded items.`;
 
     // Call AI with automatic provider cascade
     const aiResult = await callAI({
@@ -404,9 +423,11 @@ Think silently about the true risk level, discard false positives (like 403s on 
       temperature: 0.2,
       apiKeys,
       json: true,
+      jsonSchema: ANALYSIS_SCHEMA,
+      reasoning: criticalFiles.length > 0 || highConfidence.length > 0 ? 'high' : 'medium',
       overallMs: 35000,
       messages: [
-        { role: 'system', content: 'You are a senior offensive security analyst. Analyze the scan data and return accurate, evidence-grounded JSON only. Do not include markdown fences or commentary outside the JSON object.' },
+        { role: 'system', content: SECURITY_SYSTEM_PROMPT },
         { role: 'user', content: prompt }
       ],
     });

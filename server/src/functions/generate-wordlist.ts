@@ -1,6 +1,7 @@
 
 import { callAI, extractJSON } from '../ai-provider.js';
 import { sanitizePathCandidate } from '../lib/ai-sanitize.js';
+import { RECON_SYSTEM_PROMPT, WORDLIST_SCHEMA } from '../lib/ai-schemas.js';
 import {
   ADMIN_PATHS,
   EXTRA_SENSITIVE_PATHS,
@@ -667,52 +668,54 @@ export const handler = async (req: Request): Promise<Response> => {
       ? `Detected technologies: ${detectedTechs.join(', ')}. Server: ${techFingerprint?.server || 'unknown'}. Backend: ${techFingerprint?.backend || 'unknown'}. CMS: ${techFingerprint?.cms || 'none'}. Framework: ${techFingerprint?.framework || 'none'}. Generate technology-specific admin panel paths, known CVE endpoints, and misconfigurations for these EXACT technologies.`
       : 'No specific technology detected. Generate broad reconnaissance paths covering top 20 CMS/frameworks.';
 
-    const prompt = `You are an ELITE PENETRATION TESTER and RED TEAM OPERATOR. Generate a COMPREHENSIVE, TARGETED list of discovery paths for "${domain}".
+    const prompt = `You are an elite reconnaissance operator building a discovery wordlist for an authorized test of "${domain}".
+Your job is to propose paths that are LIKELY TO EXIST on this exact stack, not to dump a generic directory list.
 
 CONTEXT:
 ${techContext}
 
-CRITICAL METHODOLOGY — THINK LIKE AN ATTACKER:
-1. Consider the domain name "${domain}" — derive custom admin paths from it (e.g. if domain is "shopify.com", try /shopify-admin, /${domain.split('.')[0]}-admin, /${domain.split('.')[0]}/admin)
-2. Think about what CMS/framework this site likely uses based on technology signals
-3. Generate paths that expose MISCONFIGURATIONS, not just standard admin panels
-4. Include paths that reveal INFORMATION LEAKAGE (debug info, stack traces, config dumps)
-5. Include ZERO-DAY style paths: Spring Boot Actuator, Laravel Ignition, Next.js _next, Vercel config, Cloud SSRF metadata
-6. Include API documentation paths: /swagger-ui, /redoc, /api-docs, /openapi.json, /graphql/playground
+METHOD:
+1. Read the technology evidence above. Prefer paths that only make sense for those products.
+2. Derive brand/tenant paths from the domain label "${domain.split('.')[0]}" (for example /<label>-admin, /<label>/admin, /<label>-portal, /api/<label>).
+3. Think in terms of the 2026 delivery stack: edge/CDN, serverless functions, API gateways, identity providers, feature-flag consoles, observability tools, headless CMS, Kubernetes dashboards, AI/LLM proxies, and SaaS control planes.
+4. Favour misconfiguration and information-leak surfaces over generic marketing pages.
+5. Do not propose a path that needs a query string, a specific host, or a concrete CVE identifier. A CVE-based path is only useful when the exact affected version is already in evidence.
 
-CATEGORIES TO COVER (generate 20+ paths per category):
+CATEGORIES TO COVER (aim for breadth, then rank by likelihood):
 
 TIER 1 — HIGH PROBABILITY:
-- Standard admin panels (admin, administrator, backend, control, cpanel, webmaster)
-- CMS-specific paths based on detected technology
-- Authentication endpoints (login, signin, auth, oauth, sso, saml, cas)
-- Known vulnerable endpoints for detected framework version
-- Password reset / account recovery endpoints
+- Standard and product-specific admin/back-office consoles (admin, administrator, backend, control panel, cpanel, webmaster, staff, ops)
+- CMS/framework login and setup paths for the detected stack
+- Authentication surfaces (login, signin, auth, oauth, oidc, sso, saml, cas, mfa)
+- Password reset / account recovery / registration
+- Vendor-specific consoles (for example /_strapi/admin, /ghost, /wp-admin, /umbraco, /sitecore/admin, /manager/html) only when the stack suggests them
 
 TIER 2 — MEDIUM PROBABILITY:
-- API endpoints with versioning (/api/v1/, /api/v2/, /api/v3/, /graphql, /swagger, /rest/)
-- Cloud metadata endpoints (/metadata, /.well-known/, /server-status, /server-info)
-- Debug/profiler endpoints (debug, _debugbar, profiler, phpinfo, trace, _profiler)
-- Environment-specific paths (staging, dev, test, sandbox, canary, uat, qa, preprod)
-- CI/CD exposure (jenkins, gitlab, github, bamboo, travis, circleci, drone)
-- Monitoring endpoints (/metrics, /prometheus, /grafana, /kibana, /health, /status)
+- Versioned APIs and schema surfaces (/api/v1, /api/v2, /graphql, /graphiql, /swagger, /swagger-ui, /redoc, /openapi.json, /api-docs)
+- Identity and gateway surfaces (/realms, /auth/realms, /.well-known/openid-configuration, /oauth2, /connect)
+- Debug/profiler surfaces (debug, _debugbar, profiler, phpinfo, _profiler, __debug__, actuator)
+- Environment and preview paths (staging, dev, test, sandbox, canary, uat, qa, preprod, preview)
+- CI/CD and source control (jenkins, gitlab, github, bitbucket, bamboo, drone, argo, tekton)
+- Observability (metrics, prometheus, grafana, kibana, jaeger, tempo, sentry, health, status, readiness, liveness)
+- Edge/serverless metadata and build artifacts (netlify, vercel, cloudflare, amplify, firebase, serverless, .netlify, .vercel)
+- AI/LLM surfaces (chat, copilot, assistant, inference, v1/chat/completions, mcp, model, embeddings) when the product plausibly exposes them
 
 TIER 3 — LOW PROBABILITY (DEEP RECON):
-- Backup/archive discovery (*.bak, *.old, *.backup, *.orig, *.swp, *.save)
-- Hidden/dot-file paths (.admin, .secret, .internal, .hidden, .config)
-- Infrastructure endpoints (actuator, health, metrics, status, info, jolokia)
-- Docker/Kubernetes endpoints (portainer, kubernetes, k8s, rancher, helm)
-- Database admin tools (phpmyadmin, adminer, pgadmin, mongo-express, redis-commander)
-- Domain-derived custom paths based on "${domain}"
-- Source code/version exposure (.git/HEAD, .svn/entries, .hg/dirstate, .bzr)
+- Backup/archive discovery (*.bak, *.old, *.backup, *.orig, *.swp, *.save, ~)
+- Hidden/dot paths (.admin, .secret, .internal, .hidden, .config, .well-known)
+- Infrastructure endpoints (actuator, jolokia, server-status, server-info, env, heapdump, threaddump)
+- Container/orchestration (portainer, rancher, kubernetes, k8s, helm, openshift, argo)
+- Database/admin tools (phpmyadmin, adminer, pgadmin, mongo-express, redis-commander, sequelize, prisma-studio)
+- Source/version exposure (.git/HEAD, .svn/entries, .hg/dirstate, .bzr, source maps, SBOM, composer.lock, package-lock.json)
+- Domain-derived custom paths for "${domain}" and its label
 
-Respond ONLY with valid JSON:
-{
-  "highProbability": ["path1", "path2", ...],
-  "mediumProbability": ["path1", "path2", ...],
-  "lowProbability": ["path1", "path2", ...],
-  "reasoning": "Brief explanation of generation strategy"
-}`;
+OUTPUT RULES:
+- Return relative paths with a leading "/". No scheme, no host, no query string, no fragment, no whitespace, no traversal, no angle brackets.
+- Do not repeat the same path across tiers. Order each tier by how likely it is on this stack.
+- Keep every entry a plausible HTTP path. Do not include explanations inside the arrays.
+- If the stack evidence is weak, say so in "reasoning" and keep the list conservative.
+
+Return ONLY the JSON object required by the schema.`;
 
     let aiWordlist: { highProbability: string[]; mediumProbability: string[]; lowProbability: string[]; reasoning: string } = {
       highProbability: [],
@@ -728,12 +731,11 @@ Respond ONLY with valid JSON:
       temperature: 0.5,
       apiKeys,
       json: true,
+      jsonSchema: WORDLIST_SCHEMA,
+      reasoning: 'low',
       overallMs: 30000,
       messages: [
-        {
-          role: 'system',
-          content: 'You are an elite cybersecurity reconnaissance tool. Return only valid JSON: no markdown fences, no commentary, no thinking text.'
-        },
+        { role: 'system', content: RECON_SYSTEM_PROMPT },
         { role: 'user', content: prompt }
       ],
     });

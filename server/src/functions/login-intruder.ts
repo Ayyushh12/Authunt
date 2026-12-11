@@ -3,6 +3,7 @@ import * as http from 'http';
 import * as https from 'https';
 import { callAI } from '../ai-provider.js';
 import { sanitizeCredentialList } from '../lib/ai-sanitize.js';
+import { CREDENTIAL_SCHEMA, RECON_SYSTEM_PROMPT } from '../lib/ai-schemas.js';
 
 const corsHeaders = {
     'Access-Control-Allow-Origin': '*',
@@ -119,57 +120,15 @@ function applyPayloadRules(payload: string, rules: PayloadRule[], prefix = '', s
 // ──────────────────────────────────────────
 // WORDLIST GENERATION
 // ──────────────────────────────────────────
-async function generateSmartWordlist(target: string, username: string, mode: 'passwords' | 'usernames', aiPrompt?: string): Promise<string[]> {
-    const domain = target.split('.')[0];
+/**
+ * Deterministic credential seeds. These are always tried even when the model
+ * returns a list: the model adds context-specific ideas, it does not replace
+ * the default/target-derived coverage that makes a small wordlist useful.
+ */
+function deterministicCredentialList(target: string, username: string, mode: 'passwords' | 'usernames'): string[] {
+    const domain = target.split('.')[0] || target;
+    const brand = domain.charAt(0).toUpperCase() + domain.slice(1);
     const year = new Date().getFullYear();
-
-    // Always ask the provider for a targeted list; the response cache makes
-    // repeated runs against the same target effectively free. The operator's
-    // hint is optional — without it we still use the target and mode as context.
-    const context = (aiPrompt || '').trim()
-        || (mode === 'usernames'
-            ? `Common and target-derived usernames for ${target}, including role accounts and email-style names.`
-            : `Realistic default and target-derived passwords for ${target} and username "${username || 'unknown'}".`);
-
-    try {
-        const result = await callAI({
-            purpose: `Login Intruder ${mode} wordlist`,
-            json: true,
-            maxTokens: 900,
-            temperature: 0.45,
-            overallMs: 9000,
-            messages: [
-                {
-                    role: 'system',
-                    content: `You generate bounded credential candidates for an authorized penetration test.
-Return ONLY JSON in the shape {"values":["...","..."]}.
-Rules: at most 50 values; one credential per entry; no commentary, numbering, markdown or duplicates; values are case-sensitive; no newlines inside a value.`
-                },
-                {
-                    role: 'user',
-                    content: `Target: ${target}
-Mode: ${mode}
-Known username: ${username || 'unknown'}
-Operator context: "${context}"
-Generate ${mode} candidates ordered by likelihood, including target-derived and common default patterns.`
-                }
-            ]
-        });
-
-        if (result.success && result.content) {
-            const parsed = (() => {
-                try { return JSON.parse(result.content); } catch { return null; }
-            })();
-            const list = sanitizeCredentialList(parsed ?? result.content, { maxItems: 50, maxLength: 128 });
-            if (list.length >= 5) {
-                console.log(`[Intruder] AI ${mode} list via ${result.provider}/${result.model}: ${list.length} usable entries`);
-                return list;
-            }
-            console.warn('[Intruder] AI list had too few usable entries, using static list');
-        }
-    } catch (aiError) {
-        console.warn('[Intruder] AI wordlist generation failed, using static list:', aiError instanceof Error ? aiError.message : 'unknown');
-    }
 
     if (mode === 'usernames') {
         return [
@@ -177,11 +136,14 @@ Generate ${mode} candidates ordered by likelihood, including target-derived and 
             'webmaster', 'manager', 'support', 'operator', 'superadmin', 'sysadmin',
             'admin1', 'admin123', 'adminadmin', 'demo', 'master', 'backup',
             'service', 'system', 'staff', 'moderator', 'editor', 'owner',
-            domain, `admin@${target}`, `info@${target}`, `root@${target}`,
+            'deploy', 'devops', 'sre', 'security', 'helpdesk', 'billing',
+            domain, `${domain}.admin`, `${domain}_admin`, `admin@${domain}`,
+            `admin@${target}`, `info@${target}`, `root@${target}`, `support@${target}`,
         ].filter(Boolean);
     }
 
     const years = [year, year - 1, year - 2];
+    const seasons = ['Spring', 'Summer', 'Fall', 'Autumn', 'Winter'];
     const base = [
         'password', '123456', '12345678', '123456789', '1234567890',
         'admin', 'admin123', 'admin1234', 'password1', 'password123',
@@ -197,33 +159,111 @@ Generate ${mode} candidates ordered by likelihood, including target-derived and 
         'pass', 'pass123', 'pass1234', 'passwd',
         'qwe123', 'asd123', 'zxc123', 'wsx123', 'Admin12345',
         'Password123!', 'Welcome@123',
+        'Company@123', 'Company123!', 'Company#1', 'Corporate123!',
     ];
 
     for (const y of years) {
         base.push(
-            `${domain}${y}`, `${domain}@${y}`, `${domain}${y}!`,
+            `${domain}${y}`, `${domain}@${y}`, `${domain}${y}!`, `${domain}#${y}`, `${domain}@${y}!`,
             `admin${y}`, `password${y}`, `P@ssw0rd${y}`,
             `${y}`, `${y}!`, `${y}#`,
-            `${domain}!${y}`, `Welcome${y}`, `Spring${y}`, `Fall${y}`, `Winter${y}`, `Summer${y}`
+            `${domain}!${y}`, `${brand}${y}`, `${brand}${y}!`, `${brand}@${y}`,
+            `Welcome${y}`, `${domain.charAt(0).toUpperCase()}${domain.slice(1)}@${y}`,
         );
+        for (const season of seasons) base.push(`${season}${y}`, `${season}${y}!`, `${season}@${y}`);
     }
 
     if (username) {
         base.push(
             username, `${username}123`, `${username}1234`, `${username}!`,
             `${username}@123`, `${username}${year}`, `${username}@${year}`,
-            `${username}1`, `${username}12`,
+            `${username}1`, `${username}12`, `${username}#${year}`,
         );
     }
 
     base.push(
         domain, `${domain}123`, `${domain}1234`, `${domain}!`,
         `${domain}@123`, `${domain}#1`, `${domain}admin`,
-        `${domain.charAt(0).toUpperCase() + domain.slice(1)}123!`,
-        `${domain.charAt(0).toUpperCase() + domain.slice(1)}!`,
+        `${brand}123!`, `${brand}!`, `${brand}@123`, `${brand}#${year}`,
     );
 
     return [...new Set(base)];
+}
+
+function mergeCredentialLists(primary: string[], secondary: string[], mode: 'passwords' | 'usernames', limit: number): string[] {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const value of [...primary, ...secondary]) {
+        const key = mode === 'usernames' ? value.toLowerCase() : value;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(value);
+        if (out.length >= limit) break;
+    }
+    return out;
+}
+
+export async function generateSmartWordlist(target: string, username: string, mode: 'passwords' | 'usernames', aiPrompt?: string): Promise<string[]> {
+    const deterministic = deterministicCredentialList(target, username, mode);
+    const domain = target.split('.')[0] || target;
+    const year = new Date().getFullYear();
+
+    // Always ask the provider for a targeted list; the response cache makes
+    // repeated runs against the same target effectively free. The operator's
+    // hint is optional — without it we still use the target and mode as context.
+    const context = (aiPrompt || '').trim()
+        || (mode === 'usernames'
+            ? `Common and target-derived usernames for ${target}, including role accounts and email-style names.`
+            : `Realistic default and target-derived passwords for ${target} and username "${username || 'unknown'}".`);
+
+    try {
+        const result = await callAI({
+            purpose: `Login Intruder ${mode} wordlist`,
+            json: true,
+            jsonSchema: CREDENTIAL_SCHEMA,
+            reasoning: 'low',
+            maxTokens: 1200,
+            temperature: 0.45,
+            overallMs: 9000,
+            messages: [
+                {
+                    role: 'system',
+                    content: `${RECON_SYSTEM_PROMPT} One credential per array entry. Values are case-sensitive. No commentary, numbering, markdown or duplicates.`
+                },
+                {
+                    role: 'user',
+                    content: `Target: ${target}
+Domain label: ${domain}
+Current year: ${year}
+Mode: ${mode}
+Known username: ${username || 'unknown'}
+Operator context: "${context}"
+
+Generate at most 50 ${mode} candidates ordered by likelihood.
+- For usernames: include role accounts, service accounts, email-style names, and target-derived names. Respect common enterprise conventions (firstname.lastname, j.doe, admin, svc_<app>).
+- For passwords: include current default patterns, product/company-derived values, season+year, and realistic operator-chosen passwords. Do not use leaked-password dumps.
+- Prefer candidates that are plausible for THIS target over generic lists.`
+                }
+            ]
+        });
+
+        if (result.success && result.content) {
+            const parsed = (() => {
+                try { return JSON.parse(result.content); } catch { return null; }
+            })();
+            const list = sanitizeCredentialList(parsed ?? result.content, { maxItems: 50, maxLength: 128 });
+            if (list.length >= 5) {
+                const merged = mergeCredentialLists(list, deterministic, mode, 260);
+                console.log(`[Intruder] AI ${mode} list via ${result.provider}/${result.model}: ${list.length} AI + ${merged.length - list.length} deterministic entries`);
+                return merged;
+            }
+            console.warn('[Intruder] AI list had too few usable entries, using deterministic list');
+        }
+    } catch (aiError) {
+        console.warn('[Intruder] AI wordlist generation failed, using deterministic list:', aiError instanceof Error ? aiError.message : 'unknown');
+    }
+
+    return [...deterministic];
 }
 
 // ──────────────────────────────────────────

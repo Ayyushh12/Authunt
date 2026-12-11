@@ -1,5 +1,6 @@
 import { callAI, parseAIJson } from '../ai-provider.js';
 import { sanitizePathCandidate } from '../lib/ai-sanitize.js';
+import { FUZZER_SCHEMA, RECON_SYSTEM_PROMPT } from '../lib/ai-schemas.js';
 import { CORPUS_DISCOVERY_PATHS, HIDDEN_PARAMETERS } from '../lib/payload-corpus.js';
 import {
   type LogFn,
@@ -262,14 +263,26 @@ export async function runFuzzer(target: Target, log: LogFn, opt: Record<string, 
   if (depth === '3' && Date.now() < deadline - 12_000) {
     log(`[ACTIVE] Asking the AI provider for context-aware path mutations (advisory only)...`);
     const aiPrompt = String(opt.aiPrompt || `Hidden admin panels, backups and API endpoints for ${target.host}.`);
+    // Show the model what the crawler already proved exists so it proposes
+    // novel mutations instead of repeating the obvious static seeds.
+    const knownPaths = [...paths].slice(0, 30);
     const ai = await callAI({
       purpose: 'advanced-fuzzer-wordlist',
       json: true,
+      jsonSchema: FUZZER_SCHEMA,
+      reasoning: 'low',
       overallMs: 7000,
-      maxTokens: 700,
+      maxTokens: 900,
       messages: [{
         role: 'system',
-        content: `You are an offensive-security assistant. For the target "${target.host}" and the operator context "${aiPrompt}", return exactly JSON {"paths":["...","..."]} with up to 25 likely hidden paths. Paths must be relative (no scheme, no leading slash) and context-specific. No explanations.`,
+        content: RECON_SYSTEM_PROMPT,
+      }, {
+        role: 'user',
+        content: `Target host: ${target.host}
+Operator context: "${aiPrompt}"
+Already discovered paths (do not repeat these): ${knownPaths.length > 0 ? knownPaths.join(', ') : 'none'}
+
+Return up to 25 NEW path mutations that are plausible for this host. Use only relative paths with no scheme, host, query string or leading slash. Prefer adjacent naming conventions, version bumps, environment prefixes/suffixes, backup/editor variants of known paths, and product-specific consoles. Return only the JSON object.`,
       }],
     });
     if (ai.success && ai.content) {
