@@ -46,6 +46,7 @@ interface ScanResult {
   hasPasswordField?: boolean;
   hasCsrfToken?: boolean;
   hasAuthHeader?: boolean;
+  authScheme?: string;
   authProvider?: string;
   authFlowPreserved?: boolean;
   frameworkHints?: string[];
@@ -1277,8 +1278,14 @@ function calculateConfidence(
   // Auth header
   if (result.hasAuthHeader) {
     score += 15;
-    reasons.push('WWW-Authenticate header');
+    const scheme = result.authScheme;
+    reasons.push(scheme ? `WWW-Authenticate: ${scheme}` : 'WWW-Authenticate header');
     category = 'auth';
+    if (scheme === 'NTLM' || scheme === 'Negotiate') {
+      reasons.push('Windows/IIS integrated authentication');
+    } else if (scheme === 'Basic') {
+      reasons.push('HTTP Basic credential gate (htpasswd / reverse-proxy auth)');
+    }
   }
 
   // Identity-provider redirects are strong, path-specific evidence: a generic
@@ -1416,6 +1423,16 @@ async function scanPath(
     const title = extractTitle(finalHtml);
     const loginIndicators = detectLoginIndicators(finalHtml);
     const hasAuthHeader = !!headers['www-authenticate'];
+    // Scheme-aware evidence: Basic usually means an htpasswd/admin gate, NTLM
+    // or Negotiate means Windows/IIS, Bearer means a token-protected API.
+    const authSchemeRaw = (headers['www-authenticate'] || '')
+      .match(/^\s*(Basic|Bearer|Digest|NTLM|Negotiate|AWS4-HMAC-SHA256)\b/i)?.[1];
+    const authScheme = authSchemeRaw
+      ? ({
+          basic: 'Basic', bearer: 'Bearer', digest: 'Digest',
+          ntlm: 'NTLM', negotiate: 'Negotiate', 'aws4-hmac-sha256': 'AWS4-HMAC-SHA256',
+        } as Record<string, string>)[authSchemeRaw.toLowerCase()]
+      : undefined;
     const frameworkHints = detectFramework(finalHtml, headers);
     const mimeType = headers['content-type'] || '';
 
@@ -1453,6 +1470,7 @@ async function scanPath(
       hasPasswordField: loginIndicators.hasPasswordField,
       hasCsrfToken: loginIndicators.hasCsrfToken,
       hasAuthHeader,
+      authScheme,
       frameworkHints,
       matchesBaseline: baselineComparison.matches,
       isSoft404: baselineComparison.isSoft404,

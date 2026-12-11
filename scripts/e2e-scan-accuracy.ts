@@ -344,6 +344,8 @@ async function run() {
           portal?.category === 'auth' && portal?.finalClassification === 'PROTECTED_RESOURCE' &&
           (portal?.confidenceScore || 0) >= 40,
           `class=${portal?.finalClassification} score=${portal?.confidenceScore}`);
+        check('F Basic auth scheme recorded as evidence', portal?.authScheme === 'Basic',
+          `scheme=${portal?.authScheme}`);
         check('F login surfaces NOT reported as sensitive files',
           !foundPaths.has('/admin') && !foundPaths.has('/staff-portal'),
           `found=${[...foundPaths].filter(p => p === '/admin' || p === '/staff-portal').join(',') || 'none'}`);
