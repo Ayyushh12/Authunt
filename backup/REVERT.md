@@ -461,9 +461,10 @@ git revert --no-edit 0dfb0a6 45ddc2f
 | Baseline | `90edeff` — *docs(backup): include CMS/GraphQL precision in revert guide* |
 | Sensitive/backup commit | `b43ba75` — *feat(sensitive): shared backup-discovery corpus with crawl-derived variants* |
 | Admin discovery commit | `dcdeb1b` — *feat(admin): SSO-aware admin discovery and robots/sitemap hint mining* |
+| Auth scheme evidence | `8157885` — *feat(admin): record WWW-Authenticate scheme as auth evidence* |
 | 403 technique commit | `bae5fc2` — *feat(403): proxy-quirk, IIS ADS, method-case and duplicate-header bypasses* |
 | Harness commit | `7129223` — *test(e2e): cover SSO admin discovery, backup variants, Envoy and IIS ADS bypasses* |
-| Verification harnesses | `scripts/e2e-scan-accuracy.ts` (40 checks), `scripts/e2e-403-bypass.ts` (all checks) |
+| Verification harnesses | `scripts/e2e-scan-accuracy.ts` (41 checks), `scripts/e2e-403-bypass.ts` (all checks) |
 | New shared module | `server/src/lib/backup-discovery.ts` |
 
 What this change set adds:
@@ -489,6 +490,9 @@ What this change set adds:
 - **Admin finder mines hints.** robots.txt `Disallow`, sitemap `<loc>` and
   homepage links/JS literals are scanned as intel-sourced admin routes, which
   finds custom back-office paths that no wordlist contains.
+- **Auth gates name their scheme.** `WWW-Authenticate: Basic` (htpasswd /
+  reverse-proxy gate), NTLM/Negotiate (Windows/IIS), Bearer and Digest are
+  recorded as evidence on protected admin routes.
 - **The 403 engine gained modern routing families.** Envoy/Traefik/Caddy/
   HAProxy/ALB/Azure/Cloudflare forwarded-path combos, IIS alternate data
   streams (`::$DATA`, `:$DATA`), trailing dot/space, `%u002e`, overlong UTF-8,
@@ -499,7 +503,7 @@ What this change set adds:
 To revert **only** this change set after it has been committed:
 
 ```powershell
-git revert --no-edit 7129223 bae5fc2 dcdeb1b b43ba75
+git revert --no-edit 8157885 7129223 bae5fc2 dcdeb1b b43ba75
 ```
 
 (Revert newest first. The frontend redesign and the untracked test files are
