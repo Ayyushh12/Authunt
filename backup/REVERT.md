@@ -21,6 +21,9 @@ Nothing here is imported by the app at runtime.
 | Modern stack/tech detection | `bdb4b7f` | `6e5590f` |
 | Recon/bypass accuracy (versions, mining, middleware) | `6e5590f` | `8bd45eb` |
 | Advanced module precision (CAPTCHA/cache/logger) | `8bd45eb` | `45ddc2f` |
+| Deep backup discovery + admin SSO/hints | `90edeff` | `b43ba75` + `dcdeb1b` |
+| 403 deep techniques (proxy/IIS/method case) | `dcdeb1b` | `bae5fc2` |
+| E2E coverage for the deep engines | `bae5fc2` | `7129223` |
 
 ## Baseline (403 bypasser & login intruder)
 
@@ -451,6 +454,59 @@ To revert **only** this change set after it has been committed:
 git revert --no-edit 0dfb0a6 45ddc2f
 ```
 
+## Deep discovery (backups, admin SSO, 403 routing)
+
+| Item | Value |
+| --- | --- |
+| Baseline | `90edeff` — *docs(backup): include CMS/GraphQL precision in revert guide* |
+| Sensitive/backup commit | `b43ba75` — *feat(sensitive): shared backup-discovery corpus with crawl-derived variants* |
+| Admin discovery commit | `dcdeb1b` — *feat(admin): SSO-aware admin discovery and robots/sitemap hint mining* |
+| 403 technique commit | `bae5fc2` — *feat(403): proxy-quirk, IIS ADS, method-case and duplicate-header bypasses* |
+| Harness commit | `7129223` — *test(e2e): cover SSO admin discovery, backup variants, Envoy and IIS ADS bypasses* |
+| Verification harnesses | `scripts/e2e-scan-accuracy.ts` (40 checks), `scripts/e2e-403-bypass.ts` (all checks) |
+| New shared module | `server/src/lib/backup-discovery.ts` |
+
+What this change set adds:
+
+- **Backup discovery is a shared corpus, not a flat list.** `backup-discovery.ts`
+  ships curated env/VCS/CI/IDE/cloud/DB/config/log/source-map artifacts, plus
+  generators for domain-derived archive names, backup directories, whole
+  directory archives, and suffix/extension/editor-swap variants of paths the
+  crawler already found (`/assets/app.js` → `/assets/app.js.map`,
+  `/assets/app.js.bak`, …). Everything is deduped and priority-capped.
+- **Admin and sensitive stay separate.** `/admin/`, `/adminer/`,
+  `/phpmyadmin/` and `/pma/` are generated only for the admin finder; the
+  sensitive engine filters every admin surface out of static, custom,
+  additional and generated path lists.
+- **The crawl feeds the file scan.** `useScan` sends `discoveredPaths`, and the
+  engine seeds generated backup variants from them (still validated by the same
+  content checks, so a 404 or soft-404 is never reported).
+- **Admin finder understands SSO.** Redirects to Okta, Auth0, Entra ID, Google,
+  Keycloak, Ping, OneLogin, Cloudflare Access, Cognito, Supabase, WorkOS,
+  Clerk and GitHub OAuth are attributed, and a login redirect that preserves the
+  requested path as a return target is strong evidence. Registration and
+  password-reset-only screens are capped.
+- **Admin finder mines hints.** robots.txt `Disallow`, sitemap `<loc>` and
+  homepage links/JS literals are scanned as intel-sourced admin routes, which
+  finds custom back-office paths that no wordlist contains.
+- **The 403 engine gained modern routing families.** Envoy/Traefik/Caddy/
+  HAProxy/ALB/Azure/Cloudflare forwarded-path combos, IIS alternate data
+  streams (`::$DATA`, `:$DATA`), trailing dot/space, `%u002e`, overlong UTF-8,
+  Windows separators, header-name case variants, RFC 7239 `Forwarded` grammar,
+  method casing and duplicate trusted-header ordering — each with a matching
+  transform id so control probes stay calibrated.
+
+To revert **only** this change set after it has been committed:
+
+```powershell
+git revert --no-edit 7129223 bae5fc2 dcdeb1b b43ba75
+```
+
+(Revert newest first. The frontend redesign and the untracked test files are
+unrelated to these commits and stay untouched. If the working tree still has
+the in-progress `useScan.ts` redesign, revert with `git revert -n` and keep the
+unrelated hunks.)
+
 ## AI accuracy layer (provider + grounded triage)
 
 | Item | Value |
@@ -623,16 +679,17 @@ they need no network access and no API keys:
 
 ```powershell
 # 403 accuracy: secure origin, catch-all, login wall, soft-404,
-# encoded catch-all, method tunnelling, IPv6 spoof, unstable 200 (30 checks)
+# encoded catch-all, method tunnelling, IPv6 spoof, unstable 200,
+# Next.js middleware, Envoy routing quirk, IIS ADS (~60 checks)
 $env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-403-bypass.ts
 
-# Scan accuracy: admin finder, sensitive files, tech fingerprint, wordlists (30 checks)
+# Scan accuracy: admin finder, SSO hints, sensitive files, backups (40 checks)
 $env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-scan-accuracy.ts
 
-# Recon accuracy: crawl, Wappalyzer signatures, wordlist data, dir listing (21 checks)
+# Recon accuracy: crawl, Wappalyzer signatures, wordlist data, dir listing (38 checks)
 $env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-recon-accuracy.ts
 
-# Advanced engine: 12 modules, false-positive traps + planted true positives (43 checks)
+# Advanced engine: 12 modules, false-positive traps + planted true positives (50 checks)
 $env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-advanced-engine.ts
 
 # AI layer: JSON mode, cascade, breaker, cache, sanitizers, grounding (44 checks)
@@ -664,9 +721,11 @@ sitemap and JS endpoints, must count a directory listing as a finding, and must
 
 A 403-accuracy run must show `A found real bypasses`, all technique checks
 passing, and **zero** successes for the catch-all, login-wall, soft-404,
-encoded/case/unicode catch-all and one-off-200 origins. Any success on those
-origins means the control-probe calibration or re-verification regressed and the
-scanner is producing false positives.
+encoded/case/unicode catch-all and one-off-200 origins. It must also prove the
+Next.js middleware, Envoy forwarded-path and IIS `:$DATA` origins are bypassed
+while their look-alike 404s are not. Any success on the trap origins means the
+control-probe calibration or re-verification regressed and the scanner is
+producing false positives.
 
 ## Notes
 
