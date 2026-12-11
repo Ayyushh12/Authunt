@@ -198,8 +198,80 @@ async function run() {
     s.end(JSON.stringify({ error: 'Unauthorized', path: (req.url || '').split('?')[0] }));
   });
 
+  // ── Scenario F: SSO-gated admin + robots-discovered console ──
+  // /admin hands off to a Keycloak realm with the requested path as the return
+  // target. robots.txt advertises /staff-portal, which is NOT in the wordlist
+  // and answers 401 with Basic auth. Both must be found and neither may leak
+  // into the sensitive-file results.
+  const F = 5126;
+  const SSO_LOGIN_HTML = `<!doctype html><html><head><title>Sign in to Acme</title></head><body>
+<h1>Sign in</h1><form method="post" action="/realms/acme/login-actions/authenticate">
+<input name="username" type="text"/><input name="password" type="password"/>
+<input type="hidden" name="execution" value="abc"/><button>Sign in</button></form></body></html>`;
+  const fRoutes: Record<string, any> = {
+    '/robots.txt': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'text/plain' });
+      s.end('User-agent: *\nDisallow: /staff-portal\nDisallow: /cdn-cgi/\n');
+    },
+    '/admin': (_q: any, s: any) => {
+      s.writeHead(302, {
+        location: '/realms/acme/protocol/openid-connect/auth?client_id=console&redirect_uri=%2Fadmin&state=xyz',
+      });
+      s.end();
+    },
+    '/realms/acme/protocol/openid-connect/auth': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'text/html' });
+      s.end(SSO_LOGIN_HTML);
+    },
+    '/staff-portal': (_q: any, s: any) => {
+      s.writeHead(401, { 'content-type': 'text/html', 'www-authenticate': 'Basic realm="Operations"' });
+      s.end('<html><body><h1>Authentication required</h1></body></html>');
+    },
+  };
+  const fServer = await listen(F, fRoutes, (_q, s) => {
+    s.writeHead(404, { 'content-type': 'text/html' });
+    s.end('<html><body>Not Found</body></html>');
+  });
+
+  // ── Scenario G: backup discovery from already-known site assets ──
+  // The frontend passes paths it discovered during the crawl. The scanner must
+  // derive backup/source-map variants from them, and must keep admin surfaces
+  // out of the sensitive results.
+  const G = 5127;
+  const gRoutes: Record<string, any> = {
+    '/assets/app.js': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'application/javascript' });
+      s.end('console.log("bundle");\n');
+    },
+    '/assets/app.js.map': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'application/json' });
+      s.end(JSON.stringify({
+        version: 3,
+        file: 'app.js',
+        sources: ['webpack:///./src/index.ts'],
+        sourcesContent: ["const API_KEY = 'sk_live_51H8xQ2eZvKYlo2C';\nfetch('/internal/metrics');\n"],
+        mappings: 'AAAA,SAAS,GAAG',
+        names: [],
+      }));
+    },
+    '/.env.bak': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'text/plain' });
+      s.end('APP_ENV=production\nDB_HOST=db.internal\nDB_USER=app\nDB_PASSWORD=Sup3rS3cret!\nSTRIPE_SECRET_KEY=sk_live_51H8xQ2eZvKYlo2C\n');
+    },
+    '/admin/users': (_q: any, s: any) => {
+      // A real login page living under /admin. It belongs to the admin finder,
+      // never in the sensitive-file report.
+      s.writeHead(200, { 'content-type': 'text/html' });
+      s.end(LOGIN_HTML);
+    },
+  };
+  const gServer = await listen(G, gRoutes, (_q, s) => {
+    s.writeHead(404, { 'content-type': 'text/html' });
+    s.end('<html><body>Not Found</body></html>');
+  });
+
   try {
-    for (const [label, port] of [['A catch-all-auth', A], ['B real-files', B], ['C soft-404', C], ['D catch-all-403', D], ['E catch-all-401', E]] as const) {
+    for (const [label, port] of [['A catch-all-auth', A], ['B real-files', B], ['C soft-404', C], ['D catch-all-403', D], ['E catch-all-401', E], ['F sso-admin', F]] as const) {
       const domain = `127.0.0.1:${port}`;
       const baseline = await callJson(baselineHandler, { domain });
       console.log(`\n[${label}] baseline first=${baseline.baseline?.firstStatusCode} soft404=${baseline.baseline?.isSoft404} catchAllAuth=${baseline.baseline?.catchAllAuthRedirect}`);
@@ -257,9 +329,50 @@ async function run() {
         check('E .env NOT reported (catch-all 401)', !foundPaths.has('/.env'), `found=${[...foundPaths].slice(0, 6).join(',') || 'none'}`);
         check('E /admin not verified', byPath.get('/admin')?.finalClassification !== 'VERIFIED_ADMIN', `class=${byPath.get('/admin')?.finalClassification} score=${byPath.get('/admin')?.confidenceScore}`);
       }
+      if (label.startsWith('F')) {
+        const admin = byPath.get('/admin');
+        check('F /admin identified as admin/login surface', !!admin?.isValidAdmin,
+          `class=${admin?.finalClassification} score=${admin?.confidenceScore}`);
+        check('F SSO provider identified', admin?.authProvider === 'Keycloak',
+          `provider=${admin?.authProvider}`);
+        check('F login redirect preserves the admin path', admin?.authFlowPreserved === true,
+          `preserved=${admin?.authFlowPreserved}`);
+        const portal = byPath.get('/staff-portal');
+        check('F robots.txt admin hint discovered', !!portal,
+          `path=${portal?.path} source=${portal?.source}`);
+        check('F hinted 401 classified as protected auth surface',
+          portal?.category === 'auth' && portal?.finalClassification === 'PROTECTED_RESOURCE' &&
+          (portal?.confidenceScore || 0) >= 40,
+          `class=${portal?.finalClassification} score=${portal?.confidenceScore}`);
+        check('F login surfaces NOT reported as sensitive files',
+          !foundPaths.has('/admin') && !foundPaths.has('/staff-portal'),
+          `found=${[...foundPaths].filter(p => p === '/admin' || p === '/staff-portal').join(',') || 'none'}`);
+      }
+    }
+
+    // G runs on its own because it needs the crawler's discovered paths.
+    {
+      const events = await callSse(sensitiveHandler, {
+        domain: `127.0.0.1:${G}`,
+        discoveredPaths: ['/assets/app.js', '/admin/users'],
+        additionalPaths: ['/assets/app.js.map'],
+      });
+      const complete = events.find(e => e.event === 'complete');
+      const found = (complete?.data?.results || []) as any[];
+      const foundPaths = new Set(found.map(f => f.path));
+      check('G generated backup of static credential file found', foundPaths.has('/.env.bak'),
+        `confidence=${found.find(f => f.path === '/.env.bak')?.confidenceScore}`);
+      check('G source map discovered from crawled asset', foundPaths.has('/assets/app.js.map'),
+        `confidence=${found.find(f => f.path === '/assets/app.js.map')?.confidenceScore}`);
+      check('G admin surface from crawl NOT reported as sensitive',
+        !foundPaths.has('/admin/users'),
+        `found=${[...foundPaths].filter(p => p.startsWith('/admin')).join(',') || 'none'}`);
+      check('G unserved generated variants NOT reported',
+        !foundPaths.has('/.env.old') && !foundPaths.has('/assets/app.js.bak'),
+        `found=${[...foundPaths].slice(0, 6).join(',') || 'none'}`);
     }
   } finally {
-    aServer.close(); bServer.close(); cServer.close(); dServer.close(); eServer.close();
+    aServer.close(); bServer.close(); cServer.close(); dServer.close(); eServer.close(); fServer.close(); gServer.close();
   }
 
   const failed = results.filter(r => !r.pass);

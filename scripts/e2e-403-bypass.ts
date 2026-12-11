@@ -1,7 +1,7 @@
 /**
  * End-to-end accuracy harness for the 403 bypasser.
  *
- * Eight controlled origins:
+ * Ten controlled origins:
  *  A. secure            — /admin is genuinely 403 but several techniques work.
  *  B. catch-all         — forwarding headers get a neutral 200 for ANY path.
  *  C. login-wall        — /admin redirects to a login form.
@@ -10,6 +10,9 @@
  *  F. method tunnel     — only POST body `_method=GET` is allowed.
  *  G. IPv6 spoof        — only IPv4-mapped IPv6 loopback is trusted.
  *  H. unstable          — exactly one X-Original-URL request returns admin.
+ *  I. Next.js middleware— only x-middleware-subrequest skips the ACL.
+ *  J. Envoy             — routing header + internal address unlocks /admin.
+ *  K. IIS ADS           — /admin:$DATA leaks the protected file.
  *
  * Run: npx tsx scripts/e2e-403-bypass.ts
  */
@@ -256,6 +259,48 @@ function startMiddlewareBypass(): Promise<http.Server> {
     });
 }
 
+/**
+ * J. Envoy-style edge: the origin routes on `x-envoy-original-path`, and only
+ *    that header plus an internal external-address value reaches /admin. The
+ *    rewrite happens on the root URL, exactly like a real sidecar.
+ */
+function startProxyQuirk(): Promise<http.Server> {
+    return new Promise(resolve => {
+        const server = http.createServer((req, res) => {
+            const envoyPath = String(req.headers['x-envoy-original-path'] || '');
+            const envoyAddr = String(req.headers['x-envoy-external-address'] || '');
+            const forwardedUri = String(req.headers['x-forwarded-uri'] || '');
+            const forwardedPrefix = String(req.headers['x-forwarded-prefix'] || '');
+
+            if (envoyPath === '/admin' && envoyAddr === '127.0.0.1') return send(res, 200, ADMIN_HTML);
+            if (forwardedUri === '/admin' && forwardedPrefix === '/') return send(res, 200, ADMIN_HTML);
+
+            const path = rawPath(req.url || '/');
+            if (path === '/') return send(res, 200, '<h1>Home page</h1>');
+            if (path === '/admin') return send(res, 403, '<h1>Forbidden</h1>');
+            return send(res, 404, '<h1>Not Found</h1>');
+        });
+        server.listen(0, '127.0.0.1', () => resolve(server));
+    });
+}
+
+/**
+ * K. IIS alternate-data-stream: /admin is 403, but /admin::$DATA leaks the
+ *    file through the NTFS stream syntax.
+ */
+function startIisAds(): Promise<http.Server> {
+    return new Promise(resolve => {
+        const server = http.createServer((req, res) => {
+            const path = rawPath(req.url || '/');
+            if (path === '/') return send(res, 200, '<h1>Home page</h1>');
+            if (path === '/admin:$DATA') return send(res, 200, ADMIN_HTML);
+            if (path === '/admin') return send(res, 403, '<h1>Forbidden</h1><p>Access denied.</p>');
+            return send(res, 404, '<h1>Not Found</h1>');
+        });
+        server.listen(0, '127.0.0.1', () => resolve(server));
+    });
+}
+
 function portOf(server: http.Server): number {
     return (server.address() as AddressInfo).port;
 }
@@ -342,6 +387,8 @@ async function main() {
     const ipv6Spoof = await startIpv6Spoof();
     const unstable = await startUnstable();
     const middlewareBypass = await startMiddlewareBypass();
+    const proxyQuirk = await startProxyQuirk();
+    const iisAds = await startIisAds();
 
     try {
         console.log('\n=== A. SECURE ORIGIN (real bypasses must be found) ===');
@@ -438,6 +485,26 @@ async function main() {
             iTechniques.some(t => /middleware-subrequest/i.test(t)),
             `${iSuccesses.length} successes`);
 
+        console.log('\n=== J. ENVOY / FORWARDED-PATH ROUTING QUIRK ===');
+        const j = await runBypass(`http://127.0.0.1:${portOf(proxyQuirk)}`, '/admin');
+        const jTechniques = j.results.flatMap(result => [String(result.technique), ...(result.alsoVia || []).map(String)]);
+        const jSuccesses = j.results.filter(result => result.success);
+        check('J stream completed', j.complete);
+        check('J Envoy original-path bypass found', jSuccesses.length > 0 &&
+            jTechniques.some(t => /Envoy original path|forwarded URI|Traefik/i.test(t)),
+            `${jSuccesses.length} successes`);
+        check('J header-name case variant not double-counted', jSuccesses.length <= 6,
+            `${jSuccesses.length} successes`);
+
+        console.log('\n=== K. IIS ALTERNATE DATA STREAM (::$DATA) ===');
+        const k = await runBypass(`http://127.0.0.1:${portOf(iisAds)}`, '/admin');
+        const kTechniques = k.results.flatMap(result => [String(result.technique), ...(result.alsoVia || []).map(String)]);
+        const kSuccesses = k.results.filter(result => result.success);
+        check('K stream completed', k.complete);
+        check('K IIS :$DATA bypass found', kSuccesses.length > 0 &&
+            kTechniques.some(t => /IIS suffix: .*:\$DATA$/i.test(t)),
+            `${kSuccesses.length} successes`);
+
         console.log('\nSummary:');
         console.log(`  A successes=${successes.length}, partial=${a.results.length - successes.length}, planned=${a.stats?.planned}`);
         console.log(`  B filtered=${b.stats?.falsePositivesFiltered || 0}, results=${b.results.length}`);
@@ -448,6 +515,8 @@ async function main() {
         console.log(`  G successes=${gSuccesses.length}`);
         console.log(`  H false positives=${hSuccesses.length}, reverified=${h.stats?.reverified || 0}`);
         console.log(`  I successes=${iSuccesses.length}`);
+        console.log(`  J successes=${jSuccesses.length}`);
+        console.log(`  K successes=${kSuccesses.length}`);
         console.log(process.exitCode ? '\nRESULT: FAILED' : '\nRESULT: ALL CHECKS PASSED');
     } finally {
         secure.close();
@@ -459,6 +528,8 @@ async function main() {
         ipv6Spoof.close();
         unstable.close();
         middlewareBypass.close();
+        proxyQuirk.close();
+        iisAds.close();
     }
 }
 
