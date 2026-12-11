@@ -1,10 +1,11 @@
 import http from 'node:http';
 import { AddressInfo } from 'node:net';
 
-// Offline harness for the AI layer. No real provider is contacted: three local
-// mock servers stand in for Gemini, Groq and a failing provider. This verifies
-// the accuracy contract (JSON mode, grounding, fallbacks, caching) without
-// spending API quota or depending on the network.
+// Offline harness for the AI layer. No real provider is contacted: local mock
+// servers stand in for Gemini, Groq, a failing provider, a registry that rejects
+// new schema/thinking fields, and a rate-limited provider. This verifies the
+// accuracy contract (schema transport, reasoning routing, grounding, fallbacks,
+// caching) without spending API quota or depending on the network.
 
 let passed = 0;
 let failed = 0;
