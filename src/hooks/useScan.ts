@@ -678,28 +678,57 @@ export function useScan() {
                         const msg = data.message || '';
                         if (data.phase === 'baseline') {
                           addLog(`[BASELINE] ${msg}`, 'info');
-                        } else if (data.phase === 'scanning' && data.tested > 0) {
+                        } else if (data.phase === 'scanning') {
                           if (typeof data.total === 'number') reportedTotal = data.total;
-                          // Update progress live
-                          const pct = Math.round((data.tested / data.total) * 100);
+                          // Update the corpus counters immediately (even at
+                          // tested=0) so files-only mode never sits at 0/—.
+                          const tested = typeof data.tested === 'number' ? data.tested : 0;
                           setState(prev => ({
                             ...prev,
-                            // In files-only mode the admin engine never runs, so
-                            // these counters must come from the file scanner or
-                            // the UI would show 0/— while a real scan is running.
                             ...(scanMode === 'files'
                               ? {
                                 scannedPaths: typeof data.tested === 'number' ? data.tested : prev.scannedPaths,
                                 totalPaths: typeof data.total === 'number' ? data.total : prev.totalPaths,
                               }
                               : {}),
-                            progress: scanMode === 'files'
-                              ? 35 + Math.round(pct * 0.55)
-                              : 75 + Math.round(pct * 0.15),
+                            ...(tested > 0
+                              ? {
+                                progress: scanMode === 'files'
+                                  ? 35 + Math.round((tested / Math.max(1, data.total)) * 55)
+                                  : 75 + Math.round((tested / Math.max(1, data.total)) * 15),
+                              }
+                              : {}),
                           }));
-                          if (data.tested % 40 === 0 || data.tested === data.total) {
+                          if (tested > 0 && (tested % 40 === 0 || tested === data.total)) {
                             addLog(`[SCAN] ${msg}`, 'info');
                           }
+                        }
+                      } else if (currentEvent === 'probe') {
+                        // Per-path outcome — the real request stream, including
+                        // misses and rejections, so "not found" is explainable.
+                        const path = String(data.path || '?');
+                        const status = typeof data.status === 'number' && data.status > 0 ? `HTTP ${data.status}` : 'no response';
+                        const mime = String(data.contentType || '').split(';')[0].trim();
+                        const size = typeof data.bytes === 'number' && data.bytes > 0 ? `${data.bytes} B` : '';
+                        const detail = [status, mime, size].filter(Boolean).join(' · ');
+                        const reason = data.reason ? ` — ${data.reason}` : '';
+
+                        if (data.verdict === 'found') {
+                          addLog(`[FILE] ${path} → ${detail}${reason}`, 'sensitive',
+                            typeof data.status === 'number' ? data.status : undefined,
+                            typeof data.confidence === 'number' ? data.confidence : undefined);
+                        } else if (data.verdict === 'missing') {
+                          addLog(`[MISS] ${path} → ${detail}`, 'info');
+                        } else if (data.verdict === 'blocked') {
+                          addLog(`[PROTECTED] ${path} → ${detail}${reason}`, 'warning');
+                        } else if (data.verdict === 'rejected') {
+                          addLog(`[REJECT] ${path} → ${detail}${reason}`, 'validation');
+                        } else if (data.verdict === 'redirect') {
+                          addLog(`[REDIRECT] ${path} → ${detail}${reason}`, 'redirect');
+                        } else if (data.verdict === 'throttled') {
+                          addLog(`[THROTTLE] ${path} → ${detail}${reason}`, 'waf');
+                        } else {
+                          addLog(`[ERROR] ${path} → ${detail}${reason}`, 'error');
                         }
                       } else if (currentEvent === 'result') {
                         // Live result — add to state immediately
@@ -791,6 +820,16 @@ export function useScan() {
             addLog(`[SCOPE] Canonical origin: ${scanOrigin}`, 'info');
           }
           addLog(`[SCAN] Scanned ${scannedTotal} file paths across all categories`, 'info');
+          const summary = (sensitiveData as { summary?: Record<string, number> }).summary;
+          if (summary) {
+            addLog(
+              `[SUMMARY] found ${summary.found || 0} · missing ${summary.missing || 0} · protected ${summary.blocked || 0} · rejected ${summary.rejected || 0} · redirects ${summary.redirect || 0} · throttled ${summary.throttled || 0} · errors ${summary.error || 0}`,
+              'info'
+            );
+            if (sensitiveFiles.length === 0 && (summary.rejected || 0) > (summary.missing || 0)) {
+              addLog('[HINT] Most paths answered with content that failed proof (soft-404 / HTML / generic page). Only verified sensitive content is reported as a finding.', 'analysis');
+            }
+          }
 
           if (sensitiveFiles.length > 0) {
             const critCount = sensitiveFiles.filter(f => f.severity === 'critical').length;

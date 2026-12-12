@@ -684,6 +684,26 @@ interface ContentVerdict {
 /** Mutable per-batch signals used to adapt concurrency to a real target. */
 interface ScanSignals {
   throttled: number;
+  /** Called once per probed path, as soon as its verdict is known. */
+  onProbe?: (probe: ProbeObservation) => void;
+}
+
+/**
+ * Per-path outcome. This is deliberately separate from a finding: the terminal
+ * shows every request the scanner made (including misses and rejections) so a
+ * user can see what actually happened, while only `found` entries become
+ * validated sensitive-file results.
+ */
+export interface ProbeObservation {
+  path: string;
+  status: number;
+  contentType: string;
+  bytes: number;
+  verdict: 'found' | 'missing' | 'blocked' | 'redirect' | 'rejected' | 'throttled' | 'error';
+  reason?: string;
+  category?: SensitiveFileResult['category'];
+  severity?: SensitiveFileResult['severity'];
+  confidence?: number;
 }
 
 export interface SensitivePayloadVerdict extends ContentVerdict {
@@ -1029,6 +1049,22 @@ async function scanSensitiveFile(
 ): Promise<SensitiveFileResult | null> {
   const validationSteps: string[] = [];
 
+  // Per-path telemetry. Every exit below reports exactly one outcome so the
+  // live terminal can show the real request/verdict stream instead of only
+  // the handful of paths that survived validation.
+  const probe: ProbeObservation = {
+    path: fileInfo.path,
+    status: 0,
+    contentType: '',
+    bytes: 0,
+    verdict: 'error',
+  };
+  const emitProbe = (patch: Partial<ProbeObservation> & Pick<ProbeObservation, 'verdict'>) => {
+    Object.assign(probe, patch);
+    try { signals?.onProbe?.(probe); } catch { /* stream may be closed */ }
+    return null;
+  };
+
   // The canonical origin is resolved once by the handler. Keep the opposite
   // scheme as a fallback for hosts that only answer on http (or only https):
   // some targets answer a redirect on one scheme but refuse the connection on
@@ -1037,7 +1073,7 @@ async function scanSensitiveFile(
   try {
     originUrl = new URL(origin);
   } catch {
-    return null;
+    return emitProbe({ verdict: 'error', reason: 'invalid scan origin' });
   }
   const alternateOrigin = `${originUrl.protocol === 'https:' ? 'http:' : 'https:'}//${originUrl.host}`;
   const candidateOrigins = [origin, alternateOrigin];
@@ -1065,7 +1101,7 @@ async function scanSensitiveFile(
 
     if (!response) {
       validationSteps.push('Request failed (network error / timeout)');
-      return null;
+      return emitProbe({ verdict: 'error', reason: 'network error / timeout' });
     }
 
     let url = `${activeOrigin}${fileInfo.path}`;
@@ -1115,6 +1151,11 @@ async function scanSensitiveFile(
       }
     }
 
+    // Record the final response shape for the live terminal.
+    probe.status = statusCode;
+    probe.contentType = response.headers.get('content-type') || '';
+    probe.bytes = parseInt(response.headers.get('content-length') || '0', 10) || 0;
+
     // Unfollowed redirects are not exposures. In particular, a redirect to the
     // login page proves the file is protected — it does NOT mean it is exposed.
     if (statusCode >= 300 && statusCode < 400) {
@@ -1122,18 +1163,32 @@ async function scanSensitiveFile(
       try { await response.text(); } catch { /* consume */ }
       if (isAuthLocation(location)) {
         validationSteps.push(`Skip: redirects to authentication (${location}) — protected, not exposed`);
+        return emitProbe({ verdict: 'redirect', reason: `redirects to authentication (${location})` });
       } else if (isHomeLocation(location)) {
         validationSteps.push(`Skip: redirects to homepage (${location})`);
+        return emitProbe({ verdict: 'redirect', reason: `redirects to homepage (${location})` });
       } else {
         validationSteps.push(`Skip: redirect to ${location}`);
+        return emitProbe({ verdict: 'redirect', reason: `redirect to ${location}` });
       }
-      return null;
     }
 
-    if (statusCode === 404 || statusCode >= 500) {
+    if (statusCode === 429 || statusCode === 503) {
+      try { await response.text(); } catch { /* consume */ }
+      validationSteps.push(`Skip: HTTP ${statusCode} (rate limited)`);
+      return emitProbe({ verdict: 'throttled', reason: `HTTP ${statusCode} (rate limited)` });
+    }
+
+    if (statusCode === 404 || statusCode === 410) {
       try { await response.text(); } catch { /* consume */ }
       validationSteps.push(`Skip: HTTP ${statusCode}`);
-      return null;
+      return emitProbe({ verdict: 'missing', reason: `HTTP ${statusCode}` });
+    }
+
+    if (statusCode >= 500) {
+      try { await response.text(); } catch { /* consume */ }
+      validationSteps.push(`Skip: HTTP ${statusCode}`);
+      return emitProbe({ verdict: 'error', reason: `HTTP ${statusCode}` });
     }
 
     // 401/403 = the resource exists but is protected. That is not an exposed
@@ -1147,13 +1202,13 @@ async function scanSensitiveFile(
       } else {
         validationSteps.push(`Skip: HTTP ${statusCode} — exists but is protected (not an exposure)`);
       }
-      return null;
+      return emitProbe({ verdict: 'blocked', reason: `HTTP ${statusCode} — protected` });
     }
 
     if (statusCode !== 200 && statusCode !== 206) {
       try { await response.text(); } catch { /* consume */ }
       validationSteps.push(`Skip: unexpected HTTP ${statusCode}`);
-      return null;
+      return emitProbe({ verdict: 'rejected', reason: `unexpected HTTP ${statusCode}` });
     }
 
     // Refuse to buffer unexpectedly large payloads (memory / timeout safety).
@@ -1161,7 +1216,7 @@ async function scanSensitiveFile(
     if (declaredLength > 8_000_000) {
       try { await response.text(); } catch { /* consume */ }
       validationSteps.push(`Skip: payload too large (${declaredLength} bytes)`);
-      return null;
+      return emitProbe({ verdict: 'rejected', reason: `payload too large (${declaredLength} bytes)` });
     }
 
     // ── Step 2: read bytes so archives/binaries are not corrupted ──
@@ -1173,20 +1228,23 @@ async function scanSensitiveFile(
     const archive = detectArchiveMagic(bytes);
     const body = binary ? '' : new TextDecoder('utf-8').decode(bytes);
 
+    probe.bytes = contentLength;
+    probe.contentType = contentType;
+
     validationSteps.push(`Content-Type: ${contentType || 'none'}`);
     validationSteps.push(`Content-Length: ${contentLength} bytes${binary ? ' (binary)' : ''}`);
 
     if (contentLength < 10) {
       validationSteps.push('Skip: empty response');
-      return null;
+      return emitProbe({ verdict: 'rejected', reason: 'empty response' });
     }
     if (fileInfo.minSize && contentLength < fileInfo.minSize) {
       validationSteps.push(`Skip: below minimum size (${fileInfo.minSize})`);
-      return null;
+      return emitProbe({ verdict: 'rejected', reason: `below minimum size (${fileInfo.minSize})` });
     }
     if (fileInfo.maxSize && contentLength > fileInfo.maxSize) {
       validationSteps.push(`Skip: above maximum size (${fileInfo.maxSize})`);
-      return null;
+      return emitProbe({ verdict: 'rejected', reason: `above maximum size (${fileInfo.maxSize})` });
     }
 
     // ── Step 3: soft-404 baseline filter ──
@@ -1201,11 +1259,11 @@ async function scanSensitiveFile(
 
       if (hashMatch) {
         validationSteps.push('Skip: body matches baseline soft-404 page');
-        return null;
+        return emitProbe({ verdict: 'rejected', reason: 'body matches baseline soft-404 page' });
       }
       if (sameLengthHtml) {
         validationSteps.push(`Skip: length ≈ baseline soft-404 (${lenPct.toFixed(1)}% diff) and body is HTML`);
-        return null;
+        return emitProbe({ verdict: 'rejected', reason: `soft-404 page (${lenPct.toFixed(1)}% length diff, HTML)` });
       }
 
       validationSteps.push(`Baseline diff: ${lenPct.toFixed(1)}% (${lenDiff}b)`);
@@ -1216,7 +1274,7 @@ async function scanSensitiveFile(
     if (baseline?.catchAllAuthRedirect && looksLikeHtml(body) &&
       /(type=["']?password|name=["']?password|sign in|log in|login)/i.test(body)) {
       validationSteps.push('Skip: body is the site-wide catch-all login page');
-      return null;
+      return emitProbe({ verdict: 'rejected', reason: 'site-wide catch-all login page' });
     }
 
     const entropy = calculateEntropy(body.slice(0, 2000));
@@ -1235,7 +1293,11 @@ async function scanSensitiveFile(
 
     if (!verdict.valid) {
       validationSteps.push(`Skip: ${verdict.reason}`);
-      return null;
+      return emitProbe({
+        verdict: 'rejected',
+        reason: `${verdict.reason} (score ${verdict.score}/45)`,
+        confidence: verdict.score,
+      });
     }
 
     // ── Step 5: build a redacted preview / optional full content ──
@@ -1271,6 +1333,14 @@ async function scanSensitiveFile(
 
     validationSteps.push(`✓ ACCEPTED — ${verdict.reason} (confidence ${verdict.score})`);
 
+    emitProbe({
+      verdict: 'found',
+      reason: verdict.reason,
+      category: fileInfo.category,
+      severity: fileInfo.severity,
+      confidence: verdict.score,
+    });
+
     return {
       url,
       path: fileInfo.path,
@@ -1293,7 +1363,10 @@ async function scanSensitiveFile(
   } catch (error) {
     validationSteps.push(`Error: ${error instanceof Error ? error.message : 'Unknown error'}`);
     console.error(`[AuthHunt] Sensitive file scan error for ${fileInfo.path}:`, error);
-    return null;
+    return emitProbe({
+      verdict: 'error',
+      reason: error instanceof Error ? error.message : 'unknown error',
+    });
   }
 }
 
@@ -1502,44 +1575,56 @@ export const handler = async (req: Request): Promise<Response> => {
           // budget runs out. They are also classified properly — a custom
           // `/.env` must be validated as a credential file, not as a generic
           // backup, or its content proof would never be accepted.
-          const explicitPaths = new Set<string>();
+          // Rank 0 = user/crawl path, 1 = bundled wordlist, 2 = generated.
+          const explicitRank = new Map<string, number>();
 
-          const addCandidate = (raw: unknown) => {
+          const addCandidate = (raw: unknown, rank: number) => {
             const path = normalizeCandidatePath(raw);
             if (!path || isAdminSurface(path) || seenPaths.has(path)) return;
             seenPaths.add(path);
             const { category, severity } = classifyCandidate(path);
             pathsToScan.push({ path, category, severity });
-            explicitPaths.add(path);
+            explicitRank.set(path, Math.min(explicitRank.get(path) ?? 2, rank));
           };
 
           if (customPaths && Array.isArray(customPaths)) {
-            customPaths.forEach(addCandidate);
+            customPaths.forEach(p => addCandidate(p, 0));
           }
 
           if (additionalPaths && Array.isArray(additionalPaths)) {
-            additionalPaths.forEach(addCandidate);
+            additionalPaths.forEach(p => addCandidate(p, 1));
           }
 
           // The crawler's own paths are real, observed URLs. Probe them
           // directly in addition to the backup variants generated from them.
           if (discoveredPaths && Array.isArray(discoveredPaths)) {
-            discoveredPaths.forEach(addCandidate);
+            discoveredPaths.forEach(p => addCandidate(p, 0));
           }
 
-          // Highest-value paths are scanned first, so if the wall-clock budget
-          // is hit the critical credential/database/config probes are already
-          // done. Explicit user/crawl paths win ties inside a severity tier.
+          // User-supplied and crawl-observed paths are scanned first, so the
+          // wall-clock budget can never silently skip the exact files the user
+          // asked for. Within a rank, critical/high paths still win.
           const severityRank: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
           pathsToScan.sort((a, b) =>
-            (severityRank[a.severity] ?? 3) - (severityRank[b.severity] ?? 3) ||
-            (explicitPaths.has(b.path) ? 1 : 0) - (explicitPaths.has(a.path) ? 1 : 0)
+            (explicitRank.get(a.path) ?? 2) - (explicitRank.get(b.path) ?? 2) ||
+            (severityRank[a.severity] ?? 3) - (severityRank[b.severity] ?? 3)
           );
 
           send('progress', { phase: 'scanning', tested: 0, total: pathsToScan.length, found: 0, message: `Scanning ${pathsToScan.length} file paths on ${scanOrigin}...` });
 
           // ── STEP 3: Scan in batches with live streaming ──
           const results: SensitiveFileResult[] = [];
+          // Every probed path is streamed as a `probe` event the moment its
+          // verdict is known. The terminal can then show the real request
+          // stream (found/missing/blocked/rejected) instead of only the few
+          // paths that survived validation.
+          const probeSummary: Record<ProbeObservation['verdict'], number> = {
+            found: 0, missing: 0, blocked: 0, redirect: 0, rejected: 0, throttled: 0, error: 0,
+          };
+          const onProbe = (obs: ProbeObservation) => {
+            probeSummary[obs.verdict] = (probeSummary[obs.verdict] || 0) + 1;
+            send('probe', obs);
+          };
           // Real hosts rate-limit. Start moderately concurrent and back off when
           // the target answers 429/503, instead of treating the resulting empty
           // scan as "no files found".
@@ -1557,7 +1642,7 @@ export const handler = async (req: Request): Promise<Response> => {
               break;
             }
             const batch = pathsToScan.slice(cursor, cursor + concurrency);
-            const signals: ScanSignals = { throttled: 0 };
+            const signals: ScanSignals = { throttled: 0, onProbe };
             const batchResults = await Promise.all(
               batch.map(fileInfo => scanSensitiveFile(scanOrigin, fileInfo, baseline, signals))
             );
@@ -1636,6 +1721,7 @@ export const handler = async (req: Request): Promise<Response> => {
             scannedCount,
             totalPaths: pathsToScan.length,
             foundCount: deduped.length,
+            summary: probeSummary,
             criticalCount: deduped.filter(r => r.severity === 'critical').length,
             highCount: deduped.filter(r => r.severity === 'high').length,
           });

@@ -322,6 +322,14 @@ async function run() {
       s.writeHead(200, { 'content-type': 'application/javascript' });
       s.end('console.log("bundle");\n');
     },
+    '/about.html': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'text/html' });
+      s.end('<!doctype html><html><head><title>About us</title></head><body><h1>About</h1></body></html>');
+    },
+    '/private.env': (_q: any, s: any) => {
+      s.writeHead(403, { 'content-type': 'text/plain' });
+      s.end('Forbidden');
+    },
   };
   const iServer = await listen(I, iRoutes, (_q, s) => {
     s.writeHead(404, { 'content-type': 'text/html' });
@@ -453,12 +461,14 @@ async function run() {
     {
       const events = await callSse(sensitiveHandler, {
         domain: `127.0.0.1:${I}`,
-        customPaths: ['/custom-secret.env', 'https://127.0.0.1/custom-full.env', '/assets/app.js'],
+        customPaths: ['/custom-secret.env', 'https://127.0.0.1/custom-full.env', '/assets/app.js', '/about.html', '/private.env'],
         discoveredPaths: ['/sitemap-exposed.sql'],
       });
       const complete = events.find(e => e.event === 'complete');
       const found = (complete?.data?.results || []) as any[];
       const foundPaths = new Set(found.map(f => f.path));
+      const probes = events.filter(e => e.event === 'probe').map(e => e.data) as any[];
+      const probeOf = (p: string) => probes.find(pr => pr.path === p);
       const env = found.find(f => f.path === '/custom-secret.env');
       check('I custom .env probed directly in files-only mode', foundPaths.has('/custom-secret.env'),
         `confidence=${env?.confidenceScore}`);
@@ -473,6 +483,29 @@ async function run() {
         `category=${found.find(f => f.path === '/sitemap-exposed.sql')?.category}`);
       check('I ordinary JS asset NOT reported as sensitive', !foundPaths.has('/assets/app.js'),
         `found=${foundPaths.has('/assets/app.js')}`);
+
+      // Live probe telemetry: every attempted path must stream exactly one
+      // outcome, so the terminal can explain "not found" instead of going quiet.
+      check('I one probe event streamed per scanned path',
+        probes.length > 0 && probes.length === complete?.data?.scannedCount,
+        `probes=${probes.length} scanned=${complete?.data?.scannedCount}`);
+      check('I probe verdict summary totals the scan',
+        (() => {
+          const s = complete?.data?.summary || {};
+          const sum = ['found', 'missing', 'blocked', 'redirect', 'rejected', 'throttled', 'error']
+            .reduce((n, k) => n + (s[k] || 0), 0);
+          return sum === probes.length;
+        })(),
+        `summary=${JSON.stringify(complete?.data?.summary)}`);
+      check('I protected file reported as blocked, not found',
+        probeOf('/private.env')?.verdict === 'blocked' && !foundPaths.has('/private.env'),
+        `verdict=${probeOf('/private.env')?.verdict} status=${probeOf('/private.env')?.status}`);
+      check('I HTML page rejected with a visible reason',
+        probeOf('/about.html')?.verdict === 'rejected' && /HTML|soft-404|score/i.test(probeOf('/about.html')?.reason || ''),
+        `verdict=${probeOf('/about.html')?.verdict} reason=${probeOf('/about.html')?.reason}`);
+      check('I user paths are prioritised ahead of the generated corpus',
+        probes.findIndex(pr => pr.path === '/private.env') <= 24,
+        `index=${probes.findIndex(pr => pr.path === '/private.env')} of ${probes.length}`);
     }
   } finally {
     aServer.close(); bServer.close(); cServer.close(); dServer.close(); eServer.close(); fServer.close(); gServer.close();
