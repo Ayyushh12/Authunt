@@ -158,7 +158,7 @@ export function ScanInput({ onStartScan, onStopScan, onReset, isScanning, status
         </div>
         <div className="flex items-center gap-2.5 p-2.5 rounded-xl bg-background/40 border border-border/40">
           <CheckCircle2 className="w-4 h-4 text-success/70" />
-          <span className="text-xs font-mono text-foreground tracking-wider">{state.foundPaths.length}</span>
+          <span className="text-xs font-mono text-foreground tracking-wider">{state.foundPaths.length + state.sensitiveFiles.length}</span>
         </div>
         <div className="flex items-center gap-2.5 p-2.5 rounded-xl bg-background/40 border border-border/40">
           <Filter className="w-4 h-4 text-muted-foreground/60" />

@@ -270,6 +270,64 @@ async function run() {
     s.end('<html><body>Not Found</body></html>');
   });
 
+  // ── Scenario H: canonical host/scheme redirect ──
+  // The apex origin answers every request with a 302 to the canonical origin
+  // (the `www`/https pattern used by most production sites). A real file scan
+  // must follow that same-site redirect once and still find planted files.
+  const H_APEX = 5128;
+  const H_CANONICAL = 5129;
+  const hCanonicalRoutes: Record<string, any> = {
+    '/.env': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'text/plain' });
+      s.end('APP_ENV=production\nDB_HOST=db.internal\nDB_USER=app\nDB_PASSWORD=CanonicalS3cret!\n');
+    },
+    '/backup.sql': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'text/plain' });
+      s.end('CREATE TABLE accounts (id int, email varchar(255));\nINSERT INTO accounts VALUES (1, "x@y.z");\n');
+    },
+  };
+  const hCanonicalServer = await listen(H_CANONICAL, hCanonicalRoutes, (_q, s) => {
+    s.writeHead(404, { 'content-type': 'text/html' });
+    s.end('<html><body>Not Found</body></html>');
+  });
+  const hApexServer = await listen(H_APEX, {}, (req, s) => {
+    const path = (req.url || '/').split('?')[0];
+    s.writeHead(302, { location: `http://127.0.0.1:${H_CANONICAL}${path}` });
+    s.end();
+  });
+
+  // ── Scenario I: files-only custom paths + crawl-discovered paths ──
+  // The user supplies `/.env` in the file-mode wordlist and the crawler
+  // reports a concrete path. Both must be probed directly (not just used to
+  // derive `.bak` variants) and validated with the right category.
+  const I = 5130;
+  const iRoutes: Record<string, any> = {
+    '/.env': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'text/plain' });
+      s.end('APP_KEY=base64:Zm9vYmFyYmF6cXV4\nDB_PASSWORD=DirectS3cret!\nREDIS_PASSWORD=r3dis\n');
+    },
+    '/custom-secret.env': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'text/plain' });
+      s.end('CUSTOM_APP_KEY=Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5MA==\nMAIL_PASSWORD=MailS3cret!\n');
+    },
+    '/custom-full.env': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'text/plain' });
+      s.end('FULL_APP_KEY=Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5MA==\nFULL_DB_PASSWORD=FullS3cret!\n');
+    },
+    '/sitemap-exposed.sql': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'text/plain' });
+      s.end('CREATE TABLE orders (id int, total int);\nINSERT INTO orders VALUES (1, 99);\n');
+    },
+    '/assets/app.js': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'application/javascript' });
+      s.end('console.log("bundle");\n');
+    },
+  };
+  const iServer = await listen(I, iRoutes, (_q, s) => {
+    s.writeHead(404, { 'content-type': 'text/html' });
+    s.end('<html><body>Not Found</body></html>');
+  });
+
   try {
     for (const [label, port] of [['A catch-all-auth', A], ['B real-files', B], ['C soft-404', C], ['D catch-all-403', D], ['E catch-all-401', E], ['F sso-admin', F]] as const) {
       const domain = `127.0.0.1:${port}`;
@@ -373,8 +431,52 @@ async function run() {
         !foundPaths.has('/.env.old') && !foundPaths.has('/assets/app.js.bak'),
         `found=${[...foundPaths].slice(0, 6).join(',') || 'none'}`);
     }
+
+    // H runs against an apex origin that redirects to a canonical origin.
+    {
+      const events = await callSse(sensitiveHandler, { domain: `127.0.0.1:${H_APEX}` });
+      const complete = events.find(e => e.event === 'complete');
+      const found = (complete?.data?.results || []) as any[];
+      const foundPaths = new Set(found.map(f => f.path));
+      check('H canonical redirect resolved to the real origin',
+        typeof complete?.data?.origin === 'string' && complete.data.origin.includes(`:${H_CANONICAL}`),
+        `origin=${complete?.data?.origin}`);
+      check('H .env found through canonical redirect', foundPaths.has('/.env'),
+        `confidence=${found.find(f => f.path === '/.env')?.confidenceScore}`);
+      check('H backup.sql found through canonical redirect', foundPaths.has('/backup.sql'),
+        `confidence=${found.find(f => f.path === '/backup.sql')?.confidenceScore}`);
+      check('H scanned a real path count', (complete?.data?.scannedCount || 0) > 50,
+        `scanned=${complete?.data?.scannedCount} total=${complete?.data?.totalPaths}`);
+    }
+
+    // I runs with caller-supplied customPaths in files-only mode.
+    {
+      const events = await callSse(sensitiveHandler, {
+        domain: `127.0.0.1:${I}`,
+        customPaths: ['/custom-secret.env', 'https://127.0.0.1/custom-full.env', '/assets/app.js'],
+        discoveredPaths: ['/sitemap-exposed.sql'],
+      });
+      const complete = events.find(e => e.event === 'complete');
+      const found = (complete?.data?.results || []) as any[];
+      const foundPaths = new Set(found.map(f => f.path));
+      const env = found.find(f => f.path === '/custom-secret.env');
+      check('I custom .env probed directly in files-only mode', foundPaths.has('/custom-secret.env'),
+        `confidence=${env?.confidenceScore}`);
+      check('I custom .env classified as credentials', env?.category === 'credentials',
+        `category=${env?.category}`);
+      check('I full-URL custom path normalised and probed', foundPaths.has('/custom-full.env'),
+        `found=${[...foundPaths].join(',') || 'none'}`);
+      check('I crawl-discovered SQL file probed directly', foundPaths.has('/sitemap-exposed.sql'),
+        `confidence=${found.find(f => f.path === '/sitemap-exposed.sql')?.confidenceScore}`);
+      check('I discovered SQL file classified as database',
+        found.find(f => f.path === '/sitemap-exposed.sql')?.category === 'database',
+        `category=${found.find(f => f.path === '/sitemap-exposed.sql')?.category}`);
+      check('I ordinary JS asset NOT reported as sensitive', !foundPaths.has('/assets/app.js'),
+        `found=${foundPaths.has('/assets/app.js')}`);
+    }
   } finally {
     aServer.close(); bServer.close(); cServer.close(); dServer.close(); eServer.close(); fServer.close(); gServer.close();
+    hApexServer.close(); hCanonicalServer.close(); iServer.close();
   }
 
   const failed = results.filter(r => !r.pass);

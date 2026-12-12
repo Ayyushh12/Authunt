@@ -635,7 +635,7 @@ export function useScan() {
             const response = await fetch('/api/scan-sensitive-files', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ domain: normalizedDomain, additionalPaths, discoveredPaths: discoveredSitePaths }),
+              body: JSON.stringify({ domain: normalizedDomain, customPaths, additionalPaths, discoveredPaths: discoveredSitePaths }),
               signal: abortControllerRef.current?.signal,
             });
 
@@ -684,6 +684,15 @@ export function useScan() {
                           const pct = Math.round((data.tested / data.total) * 100);
                           setState(prev => ({
                             ...prev,
+                            // In files-only mode the admin engine never runs, so
+                            // these counters must come from the file scanner or
+                            // the UI would show 0/— while a real scan is running.
+                            ...(scanMode === 'files'
+                              ? {
+                                scannedPaths: typeof data.tested === 'number' ? data.tested : prev.scannedPaths,
+                                totalPaths: typeof data.total === 'number' ? data.total : prev.totalPaths,
+                              }
+                              : {}),
                             progress: scanMode === 'files'
                               ? 35 + Math.round(pct * 0.55)
                               : 75 + Math.round(pct * 0.15),
@@ -762,14 +771,25 @@ export function useScan() {
         if (sensitiveError) {
           addLog(`[WARNING] Sensitive file scan issue: ${getErrorMessage(sensitiveError)}`, 'warning');
         } else if (sensitiveData) {
-          // Final reconciliation — use complete event data if we have it
-          const finalResults = sensitiveData.results || sensitiveFiles;
-          if (finalResults.length > 0 && finalResults !== sensitiveFiles) {
-            sensitiveFiles = finalResults;
-            setState(prev => ({ ...prev, sensitiveFiles: finalResults }));
-          }
+          // Final reconciliation — the `complete` event is authoritative.
+          const finalResults = (sensitiveData.results as SensitiveFileResult[] | undefined) || sensitiveFiles;
+          sensitiveFiles = finalResults;
 
           const scannedTotal = sensitiveData.scannedCount || 0;
+          const totalTested = (sensitiveData as { totalPaths?: number }).totalPaths || scannedTotal;
+          const scanOrigin = (sensitiveData as { origin?: string }).origin;
+
+          setState(prev => ({
+            ...prev,
+            sensitiveFiles: finalResults,
+            ...(scanMode === 'files'
+              ? { scannedPaths: scannedTotal, totalPaths: totalTested }
+              : {}),
+          }));
+
+          if (scanOrigin) {
+            addLog(`[SCOPE] Canonical origin: ${scanOrigin}`, 'info');
+          }
           addLog(`[SCAN] Scanned ${scannedTotal} file paths across all categories`, 'info');
 
           if (sensitiveFiles.length > 0) {

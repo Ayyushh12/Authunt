@@ -559,12 +559,131 @@ function isHomeLocation(location: string): boolean {
   }
 }
 
+const SCAN_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+
+function hostKey(hostname: string): string {
+  return hostname.toLowerCase().replace(/^www\./i, '');
+}
+
+/**
+ * Return the origin of a redirect target when it stays on the scanned site
+ * (www-insensitive), otherwise null. Off-site hops (SSO, CDNs) are never
+ * followed: a redirect to a third party is not proof about the target itself.
+ */
+function sameSiteOrigin(candidate: string, domain: string): string | null {
+  try {
+    const url = new URL(candidate);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    const base = new URL(`https://${domain}`);
+    if (hostKey(url.hostname) !== hostKey(base.hostname)) return null;
+    return url.origin;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve the site's canonical origin before scanning.
+ *
+ * Almost every production site canonicalises `example.com` → `https://www.example.com`
+ * (or http → https). If the file scan keeps requesting the non-canonical host
+ * with `redirect: 'manual'`, every probe returns a 301 and is (correctly but
+ * uselessly) discarded — the scan then reports zero files on a target that is
+ * actually reachable. Following the same-site redirect once and scanning the
+ * canonical origin is what makes the file scan work against real sites.
+ */
+async function discoverCanonicalOrigin(domain: string): Promise<string> {
+  for (const scheme of ['https', 'http'] as const) {
+    let current = `${scheme}://${domain}/authunt-origin-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    let origin = `${scheme}://${domain}`;
+
+    try {
+      for (let hop = 0; hop < 4; hop++) {
+        const response = await fetch(current, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: AbortSignal.timeout(6000),
+          headers: { 'User-Agent': SCAN_UA, 'Cache-Control': 'no-cache' },
+        });
+        const location = response.headers.get('location');
+        try { await response.text(); } catch { /* consume */ }
+
+        if (response.status >= 300 && response.status < 400 && location) {
+          let absolute: string;
+          try {
+            absolute = new URL(location, current).toString();
+          } catch {
+            return origin;
+          }
+          const nextOrigin = sameSiteOrigin(absolute, domain);
+          // Off-site canonicalisation (IdP/CDN) — keep probing the target.
+          if (!nextOrigin) return origin;
+          current = absolute;
+          origin = nextOrigin;
+          continue;
+        }
+
+        return origin;
+      }
+
+      return origin;
+    } catch {
+      // Connection failed on this scheme (e.g. https-only host while trying
+      // http, or vice versa) — try the other one.
+      continue;
+    }
+  }
+
+  // No scheme answered; keep the historical default. The per-request fallback
+  // still retries the other scheme before giving up.
+  return `https://${domain}`;
+}
+
+/** Normalise a user/crawler supplied path or URL into a same-origin path. */
+function normalizeCandidatePath(raw: unknown): string | null {
+  let value = typeof raw === 'string' ? raw.trim() : '';
+  if (!value) return null;
+
+  value = value.split('#')[0].split('?')[0];
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
+    try {
+      value = new URL(value).pathname;
+    } catch {
+      return null;
+    }
+  }
+
+  if (!value.startsWith('/')) value = `/${value}`;
+  value = value.replace(/\/{2,}/g, '/');
+  if (value.length > 400) return null;
+  if (/[<>"'{}|\\^`\s]/.test(value)) return null;
+  return value;
+}
+
+/** Category + severity for an arbitrary path supplied by a user or crawler. */
+function classifyCandidate(rawPath: string): {
+  category: SensitiveFileResult['category'];
+  severity: SensitiveFileResult['severity'];
+} {
+  const category = inferSensitiveCategory(rawPath);
+  const severity: SensitiveFileResult['severity'] =
+    category === 'database' || category === 'credentials' ? 'critical'
+      : category === 'git' || category === 'config' || category === 'backup' || category === 'source' ? 'high'
+        : 'medium';
+  return { category, severity };
+}
+
 interface ContentVerdict {
   valid: boolean;
   score: number;
   reason: string;
   steps: string[];
   method: string;
+}
+
+/** Mutable per-batch signals used to adapt concurrency to a real target. */
+interface ScanSignals {
+  throttled: number;
 }
 
 export interface SensitivePayloadVerdict extends ContentVerdict {
@@ -903,27 +1022,41 @@ function validateContent(
 
 // Validate a sensitive file result
 async function scanSensitiveFile(
-  domain: string,
+  origin: string,
   fileInfo: typeof sensitiveFilePaths[0],
-  baseline?: BaselineInfo
+  baseline?: BaselineInfo,
+  signals?: ScanSignals
 ): Promise<SensitiveFileResult | null> {
   const validationSteps: string[] = [];
-  const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+
+  // The canonical origin is resolved once by the handler. Keep the opposite
+  // scheme as a fallback for hosts that only answer on http (or only https):
+  // some targets answer a redirect on one scheme but refuse the connection on
+  // the other, and a single failure must not abort the whole file.
+  let originUrl: URL;
+  try {
+    originUrl = new URL(origin);
+  } catch {
+    return null;
+  }
+  const alternateOrigin = `${originUrl.protocol === 'https:' ? 'http:' : 'https:'}//${originUrl.host}`;
+  const candidateOrigins = [origin, alternateOrigin];
 
   try {
-    // ── Step 1: request with manual redirects, trying https then http ──
+    // ── Step 1: request with manual redirects, retrying the other scheme only
+    // when the connection itself fails ──
     let response: Response | null = null;
-    let protocol: 'http' | 'https' = 'https';
+    let activeOrigin = origin;
 
-    for (const scheme of ['https', 'http'] as const) {
+    for (const candidateOrigin of candidateOrigins) {
       try {
-        response = await fetch(`${scheme}://${domain}${fileInfo.path}`, {
+        response = await fetch(`${candidateOrigin}${fileInfo.path}`, {
           method: 'GET',
           redirect: 'manual',
           signal: AbortSignal.timeout(10000),
-          headers: { 'User-Agent': UA, 'Accept': '*/*' },
+          headers: { 'User-Agent': SCAN_UA, 'Accept': '*/*' },
         });
-        protocol = scheme;
+        activeOrigin = candidateOrigin;
         break;
       } catch {
         response = null;
@@ -935,11 +1068,17 @@ async function scanSensitiveFile(
       return null;
     }
 
-    let url = `${protocol}://${domain}${fileInfo.path}`;
+    let url = `${activeOrigin}${fileInfo.path}`;
     let statusCode = response.status;
     let redirectLocation = response.headers.get('location') || '';
 
     validationSteps.push(`Request: GET ${fileInfo.path} → HTTP ${statusCode}`);
+
+    // Rate limiting is a scanning signal, not a finding. Record it so the
+    // handler can lower concurrency instead of hammering the target.
+    if (signals && (statusCode === 429 || statusCode === 503)) {
+      signals.throttled++;
+    }
 
     // Directory tools (phpmyadmin, adminer, manager) legitimately redirect to
     // their index page. Follow at most two same-host redirects, but never to a
@@ -963,7 +1102,7 @@ async function scanSensitiveFile(
           method: 'GET',
           redirect: 'manual',
           signal: AbortSignal.timeout(10000),
-          headers: { 'User-Agent': UA, 'Accept': '*/*' },
+          headers: { 'User-Agent': SCAN_UA, 'Accept': '*/*' },
         });
         response = followed;
         statusCode = followed.status;
@@ -1185,9 +1324,25 @@ export const handler = async (req: Request): Promise<Response> => {
         };
 
         try {
-          // ── STEP 1: Establish baseline for soft-404 detection ──
-          send('progress', { phase: 'baseline', message: 'Establishing baseline for soft-404 detection...' });
+          // ── STEP 0: Resolve the canonical origin ──
+          // A site that canonicalises example.com → https://www.example.com
+          // (or http → https) would otherwise answer every file probe with a
+          // 301, and the scan would report zero findings on a reachable target.
+          send('progress', { phase: 'baseline', message: 'Resolving canonical host and baseline...' });
 
+          let scanOrigin = `https://${domain}`;
+          try {
+            scanOrigin = await discoverCanonicalOrigin(domain);
+            console.log(`[AuthHunt] Sensitive scan canonical origin: ${scanOrigin}`);
+            send('progress', { phase: 'baseline_done', message: `Canonical origin: ${scanOrigin}` });
+          } catch {
+            send('progress', { phase: 'baseline_done', message: 'Canonical origin fallback: https' });
+          }
+
+          const originUrl = new URL(scanOrigin);
+          const alternateOrigin = `${originUrl.protocol === 'https:' ? 'http:' : 'https:'}//${originUrl.host}`;
+
+          // ── STEP 1: Establish baseline for soft-404 detection ──
           let baseline: BaselineInfo | undefined;
           try {
             // Probe several random paths with MANUAL redirects so the first-hop
@@ -1199,19 +1354,18 @@ export const handler = async (req: Request): Promise<Response> => {
               `/.authunt-missing-${Math.random().toString(36).slice(2)}`,
               `/authunt-missing-${Math.random().toString(36).slice(2)}/probe.json`,
             ];
-            const baselineUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
             const baselineDeadline = Date.now() + 12000;
 
             baselineProbe: for (const rp of randomPaths) {
               if (Date.now() > baselineDeadline) break;
-              for (const scheme of ['https', 'http'] as const) {
+              for (const probeOrigin of [scanOrigin, alternateOrigin]) {
                 if (Date.now() > baselineDeadline) break baselineProbe;
                 try {
-                  const resp = await fetch(`${scheme}://${domain}${rp}`, {
+                  const resp = await fetch(`${probeOrigin}${rp}`, {
                     method: 'GET',
                     redirect: 'manual',
                     signal: AbortSignal.timeout(5000),
-                    headers: { 'User-Agent': baselineUa, 'Cache-Control': 'no-cache' },
+                    headers: { 'User-Agent': SCAN_UA, 'Cache-Control': 'no-cache' },
                   });
                   const location = resp.headers.get('location');
                   let body = '';
@@ -1308,12 +1462,19 @@ export const handler = async (req: Request): Promise<Response> => {
           // already proved exists gets its own suffix/extension/editor-swap
           // variants, plus whole-directory archives. This is what separates a
           // backup finder from a static "top 100 backup names" list.
+          // Only feed real paths into the generator: a user wordlist may contain
+          // full URLs or comments, and those would otherwise produce junk
+          // variants (`/https:/host/x.bak`) that crowd out the 900 slots.
+          const seedPaths = [
+            ...(Array.isArray(discoveredPaths) ? discoveredPaths : []),
+            ...(Array.isArray(customPaths) ? customPaths : []),
+          ]
+            .map(p => normalizeCandidatePath(p))
+            .filter((p): p is string => !!p);
+
           const derivedBackups = generateBackupPaths({
             domain,
-            discoveredPaths: [
-              ...(Array.isArray(discoveredPaths) ? discoveredPaths : []),
-              ...(Array.isArray(customPaths) ? customPaths : []),
-            ],
+            discoveredPaths: seedPaths,
             extraNames: [domainName, domainFull],
             limit: 900,
           });
@@ -1336,70 +1497,80 @@ export const handler = async (req: Request): Promise<Response> => {
             return true;
           });
 
+          // Paths the caller explicitly asked for (user wordlist or crawl
+          // output) are scanned before the generated corpus if the wall-clock
+          // budget runs out. They are also classified properly — a custom
+          // `/.env` must be validated as a credential file, not as a generic
+          // backup, or its content proof would never be accepted.
+          const explicitPaths = new Set<string>();
+
+          const addCandidate = (raw: unknown) => {
+            const path = normalizeCandidatePath(raw);
+            if (!path || isAdminSurface(path) || seenPaths.has(path)) return;
+            seenPaths.add(path);
+            const { category, severity } = classifyCandidate(path);
+            pathsToScan.push({ path, category, severity });
+            explicitPaths.add(path);
+          };
+
           if (customPaths && Array.isArray(customPaths)) {
-            customPaths.forEach((path: string) => {
-              if (!isAdminSurface(path) && !seenPaths.has(path)) {
-                seenPaths.add(path);
-                pathsToScan.push({ path, category: 'backup', severity: 'medium' });
-              }
-            });
+            customPaths.forEach(addCandidate);
           }
 
           if (additionalPaths && Array.isArray(additionalPaths)) {
-            additionalPaths.forEach((path: string) => {
-              if (isAdminSurface(path) || seenPaths.has(path)) return;
-              seenPaths.add(path);
-              let category: SensitiveFileResult['category'] = 'leak';
-              let severity: SensitiveFileResult['severity'] = 'medium';
+            additionalPaths.forEach(addCandidate);
+          }
 
-              const lowerPath = path.toLowerCase();
-              if (lowerPath.includes('.sql') || lowerPath.includes('.db') || lowerPath.includes('.sqlite')) {
-                category = 'database'; severity = 'critical';
-              } else if (lowerPath.includes('.log')) {
-                category = 'log'; severity = 'medium';
-              } else if (lowerPath.includes('.bak') || lowerPath.includes('.old') || lowerPath.includes('.zip') || lowerPath.includes('.tar')) {
-                category = 'backup'; severity = 'high';
-              } else if (lowerPath.includes('.env') || lowerPath.includes('config') || lowerPath.includes('credential')) {
-                category = 'credentials'; severity = 'critical';
-              } else if (lowerPath.includes('.git')) {
-                category = 'git'; severity = 'high';
-              } else if (lowerPath.includes('cgi') || lowerPath.includes('.cgi')) {
-                category = 'cgi'; severity = 'medium';
-              }
-
-              pathsToScan.push({ path, category, severity });
-            });
+          // The crawler's own paths are real, observed URLs. Probe them
+          // directly in addition to the backup variants generated from them.
+          if (discoveredPaths && Array.isArray(discoveredPaths)) {
+            discoveredPaths.forEach(addCandidate);
           }
 
           // Highest-value paths are scanned first, so if the wall-clock budget
           // is hit the critical credential/database/config probes are already
-          // done. Without this, a budget cut-off would silently skip the very
-          // files that matter most.
+          // done. Explicit user/crawl paths win ties inside a severity tier.
           const severityRank: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
           pathsToScan.sort((a, b) =>
-            (severityRank[a.severity] ?? 3) - (severityRank[b.severity] ?? 3)
+            (severityRank[a.severity] ?? 3) - (severityRank[b.severity] ?? 3) ||
+            (explicitPaths.has(b.path) ? 1 : 0) - (explicitPaths.has(a.path) ? 1 : 0)
           );
 
-          send('progress', { phase: 'scanning', tested: 0, total: pathsToScan.length, found: 0, message: `Scanning ${pathsToScan.length} file paths...` });
+          send('progress', { phase: 'scanning', tested: 0, total: pathsToScan.length, found: 0, message: `Scanning ${pathsToScan.length} file paths on ${scanOrigin}...` });
 
           // ── STEP 3: Scan in batches with live streaming ──
           const results: SensitiveFileResult[] = [];
-          const batchSize = 30;
+          // Real hosts rate-limit. Start moderately concurrent and back off when
+          // the target answers 429/503, instead of treating the resulting empty
+          // scan as "no files found".
+          let concurrency = 24;
           let scannedCount = 0;
           // Hard wall-clock budget so the SSE stream always reaches `complete`
           // before the serverless function is killed.
           const scanDeadline = Date.now() + 42000;
 
-          for (let i = 0; i < pathsToScan.length; i += batchSize) {
+          let cursor = 0;
+          while (cursor < pathsToScan.length) {
             if (Date.now() > scanDeadline) {
               console.warn(`[AuthHunt] Sensitive scan time budget reached after ${scannedCount}/${pathsToScan.length} paths`);
               send('progress', { phase: 'scanning', tested: scannedCount, total: pathsToScan.length, found: results.length, message: `Time budget reached — scanned ${scannedCount}/${pathsToScan.length}` });
               break;
             }
-            const batch = pathsToScan.slice(i, i + batchSize);
+            const batch = pathsToScan.slice(cursor, cursor + concurrency);
+            const signals: ScanSignals = { throttled: 0 };
             const batchResults = await Promise.all(
-              batch.map(fileInfo => scanSensitiveFile(domain, fileInfo, baseline))
+              batch.map(fileInfo => scanSensitiveFile(scanOrigin, fileInfo, baseline, signals))
             );
+            cursor += batch.length;
+
+            if (signals.throttled > 0) {
+              const nextConcurrency = Math.max(6, Math.floor(concurrency / 2));
+              if (nextConcurrency < concurrency) {
+                console.warn(`[AuthHunt] Sensitive scan throttled (${signals.throttled}/${batch.length}) — concurrency ${concurrency}→${nextConcurrency}`);
+                concurrency = nextConcurrency;
+              }
+              await new Promise(resolve => setTimeout(resolve, 350));
+            }
 
             scannedCount += batch.length;
 
@@ -1461,7 +1632,9 @@ export const handler = async (req: Request): Promise<Response> => {
           // Send final complete event with all results
           send('complete', {
             results: deduped,
-            scannedCount: pathsToScan.length,
+            origin: scanOrigin,
+            scannedCount,
+            totalPaths: pathsToScan.length,
             foundCount: deduped.length,
             criticalCount: deduped.filter(r => r.severity === 'critical').length,
             highCount: deduped.filter(r => r.severity === 'high').length,
