@@ -26,6 +26,7 @@ Nothing here is imported by the app at runtime.
 | E2E coverage for the deep engines | `bae5fc2` | `7129223` |
 | AI reasoning/schema upgrade (v5) | `0f48e5c` | `ec170d8` |
 | Sensitive-file scan wiring (both/files) | `12299d0` | `9535116` |
+| Live file-scan probe stream (terminal) | `01a2dfe` | `c349c27` |
 
 ## Baseline (403 bypasser & login intruder)
 
@@ -685,6 +686,51 @@ git revert --no-edit 9535116
 
 (The uncommitted frontend redesign remains untouched by that revert.)
 
+## Live file-scan probe stream (terminal)
+
+| Item | Value |
+| --- | --- |
+| Baseline commit | `01a2dfe` — *docs(backup): record the file-scan wiring change set and revert path* |
+| Improvement commit | `c349c27` — *feat(scan): stream per-path file-scan probes to the live terminal* |
+| Verification harness | `scripts/e2e-scan-accuracy.ts` (56 checks) |
+| Engine | `server/src/functions/scan-sensitive-files.ts` |
+| Frontend | `src/hooks/useScan.ts` |
+
+What this change set adds:
+
+- **One `probe` SSE event per attempted path**, emitted as soon as that
+  request settles (not at the end of a batch). Each event carries the path,
+  HTTP status, MIME type, byte count, a verdict and a human-readable reason.
+  Verdicts: `found`, `missing`, `blocked`, `redirect`, `rejected`
+  (soft-404/HTML/generic/score-below-threshold), `throttled`, `error`.
+- **Live terminal lines** in both `files` and `both` modes:
+  `[FILE] /.env → HTTP 200 · text/plain · 86 B — 2 KEY=VALUE assignments detected`,
+  `[MISS] /.env.bak → HTTP 404`, `[PROTECTED] /config.php → HTTP 403 — protected`,
+  `[REJECT] /about → HTTP 200 · text/html · 94 B — soft-404 page (0.0% length diff, HTML)`.
+  An empty result is now explainable instead of appearing as a silent "not found".
+- **User and crawl paths are scanned first.** Ranking is
+  user/crawl (0) → bundled wordlist (1) → generated corpus (2), then severity.
+  A 42 s wall-clock budget can no longer skip the exact files the user supplied.
+- **Verdict summary in `complete`** (`found/missing/blocked/redirect/rejected/
+  throttled/error`) and a terminal `[SUMMARY]` line, plus a `[HINT]` when an
+  empty result is explained by soft-404/HTML pages.
+- **Honest counters from the first event:** `scannedPaths`/`totalPaths` update
+  on the initial `tested=0` progress event, so files-only mode never sits at
+  `0/—` while the scanner is working.
+- **Harness growth (51 → 56 checks):** asserts one probe per scanned path, that
+  the verdict summary totals the scan, that a 403 file is reported as blocked
+  (not found), that an HTML page is rejected with a visible reason, and that
+  user paths appear within the first probe batch.
+
+To revert **only** this probe-stream change after it has been committed:
+
+```powershell
+git revert --no-edit c349c27
+```
+
+(The earlier file-scan wiring remains in place; only the live telemetry,
+priority ranking and summary are removed.)
+
 To revert everything to the original v4.1 baseline (destructive):
 
 ```powershell
@@ -814,7 +860,7 @@ they need no network access and no API keys:
 $env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-403-bypass.ts
 
 # Scan accuracy: admin finder, SSO hints, sensitive files, backups,
-# canonical-host redirects, files-only custom paths (51 checks)
+# canonical-host redirects, files-only custom paths, live probes (56 checks)
 $env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-scan-accuracy.ts
 
 # Recon accuracy: crawl, Wappalyzer signatures, wordlist data, dir listing (38 checks)
