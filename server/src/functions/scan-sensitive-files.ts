@@ -651,6 +651,12 @@ function normalizeCandidatePath(raw: unknown): string | null {
     } catch {
       return null;
     }
+  } else {
+    // Wordlists also contain scheme-less host-prefixed paths
+    // (`example.com/.env`, `www.example.com:8443/app/.env`). Drop the host so
+    // the path is probed on the target instead of becoming `/example.com/.env`.
+    const hostPrefixed = /^(?:[a-z0-9-]+\.)+[a-z0-9-]+(?::\d+)?(\/.*)$/i.exec(value);
+    if (hostPrefixed) value = hostPrefixed[1];
   }
 
   if (!value.startsWith('/')) value = `/${value}`;

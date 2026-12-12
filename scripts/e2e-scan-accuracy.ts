@@ -314,6 +314,10 @@ async function run() {
       s.writeHead(200, { 'content-type': 'text/plain' });
       s.end('FULL_APP_KEY=Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5MA==\nFULL_DB_PASSWORD=FullS3cret!\n');
     },
+    '/hostless.env': (_q: any, s: any) => {
+      s.writeHead(200, { 'content-type': 'text/plain' });
+      s.end('HOSTLESS_APP_KEY=Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5MA==\nHOSTLESS_DB_PASSWORD=HostlessS3cret!\n');
+    },
     '/sitemap-exposed.sql': (_q: any, s: any) => {
       s.writeHead(200, { 'content-type': 'text/plain' });
       s.end('CREATE TABLE orders (id int, total int);\nINSERT INTO orders VALUES (1, 99);\n');
@@ -461,7 +465,7 @@ async function run() {
     {
       const events = await callSse(sensitiveHandler, {
         domain: `127.0.0.1:${I}`,
-        customPaths: ['/custom-secret.env', 'https://127.0.0.1/custom-full.env', '/assets/app.js', '/about.html', '/private.env'],
+        customPaths: ['/custom-secret.env', 'https://127.0.0.1/custom-full.env', '127.0.0.1/hostless.env', '/assets/app.js', '/about.html', '/private.env'],
         discoveredPaths: ['/sitemap-exposed.sql'],
       });
       const complete = events.find(e => e.event === 'complete');
@@ -475,6 +479,8 @@ async function run() {
       check('I custom .env classified as credentials', env?.category === 'credentials',
         `category=${env?.category}`);
       check('I full-URL custom path normalised and probed', foundPaths.has('/custom-full.env'),
+        `found=${[...foundPaths].join(',') || 'none'}`);
+      check('I scheme-less host-prefixed path normalised', foundPaths.has('/hostless.env'),
         `found=${[...foundPaths].join(',') || 'none'}`);
       check('I crawl-discovered SQL file probed directly', foundPaths.has('/sitemap-exposed.sql'),
         `confidence=${found.find(f => f.path === '/sitemap-exposed.sql')?.confidenceScore}`);
@@ -506,6 +512,9 @@ async function run() {
       check('I user paths are prioritised ahead of the generated corpus',
         probes.findIndex(pr => pr.path === '/private.env') <= 24,
         `index=${probes.findIndex(pr => pr.path === '/private.env')} of ${probes.length}`);
+      check('I no probe path leaked a host or scheme',
+        probes.every(pr => typeof pr.path === 'string' && pr.path.startsWith('/') && !pr.path.includes('://') && !pr.path.startsWith('/127.0.0.1/')),
+        `bad=${probes.filter(pr => !(typeof pr.path === 'string' && pr.path.startsWith('/') && !pr.path.includes('://') && !pr.path.startsWith('/127.0.0.1/'))).slice(0, 3).map(pr => pr.path).join(',') || 'none'}`);
     }
   } finally {
     aServer.close(); bServer.close(); cServer.close(); dServer.close(); eServer.close(); fServer.close(); gServer.close();
