@@ -25,6 +25,7 @@ Nothing here is imported by the app at runtime.
 | 403 deep techniques (proxy/IIS/method case) | `dcdeb1b` | `bae5fc2` |
 | E2E coverage for the deep engines | `bae5fc2` | `7129223` |
 | AI reasoning/schema upgrade (v5) | `0f48e5c` | `ec170d8` |
+| Sensitive-file scan wiring (both/files) | `12299d0` | `9535116` |
 
 ## Baseline (403 bypasser & login intruder)
 
@@ -632,6 +633,58 @@ git revert --no-edit ec170d8
 (The frontend redesign and the untracked test files are unrelated to this commit
 and stay untouched.)
 
+## Sensitive-file scan wiring (both + files-only modes)
+
+| Item | Value |
+| --- | --- |
+| Baseline commit | `12299d0` — *docs(ai): describe the expanded offline provider mocks* |
+| Improvement commit | `9535116` — *fix(scan): wire real file discovery in both and files-only modes* |
+| Verification harness | `scripts/e2e-scan-accuracy.ts` (51 checks, adds scenarios H and I) |
+| Engine | `server/src/functions/scan-sensitive-files.ts` |
+| Frontend | `src/hooks/useScan.ts`, `src/components/scan/ScanInput.tsx` (one-line counter fix) |
+
+What this change set fixes:
+
+- **Canonical origin resolution.** Production sites canonicalise
+  `example.com` → `https://www.example.com` (or http → https). The scanner used
+  `redirect: 'manual'`, so every file probe hit a 301 and was discarded — the
+  scan reported zero files on a reachable target. The handler now resolves the
+  same-site canonical origin once (max 4 hops, never following off-site IdP/CDN
+  hops) and scans that origin. The `complete` event reports the origin used.
+- **Real path discovery is actually consumed.** `customPaths` (user wordlist),
+  `additionalPaths` (bundled wordlists + crawl output) and `discoveredPaths`
+  (sitemap/robots/links/JS) are all probed directly, not merely used to derive
+  backup suffixes. Files-only mode now sends `customPaths` separately (it does
+  not run the admin engine, which used to be the only consumer).
+- **Correct classification for explicit paths.** A user/crawl `/.env` is
+  classified as credentials (not a generic backup), `.sql` as database, `.git`
+  as git, etc., so content validation and severity are right. Explicit paths win
+  ties inside a severity tier so the wall-clock budget cannot skip the exact
+  paths the user asked for.
+- **Input hardening.** Full URLs in a wordlist are normalised to same-origin
+  paths; admin surfaces are filtered out (admin finder's job); malformed or
+  full-URL seeds no longer generate junk `.bak` variants that crowd out the
+  900-slot variant budget.
+- **Honest live progress.** The scanner streams `tested/total/found` and
+  `scannedCount/totalPaths`; files-only mode now drives `scannedPaths` and
+  `totalPaths` from those events instead of showing 0 while the scan runs, and
+  the "Found" counter includes sensitive files.
+- **Rate-limit backoff.** 429/503 responses halve concurrency (floor 6) with a
+  short pause instead of silently producing an empty scan.
+- **Harness growth (41 → 51 checks):** scenario H proves an apex→canonical 302
+  is followed once and still finds `/.env` and `backup.sql`; scenario I proves
+  custom `.env` paths (including full URLs) and crawl-discovered `.sql` paths
+  are probed directly, classified correctly, and that an ordinary JS asset is
+  still rejected.
+
+To revert **only** this file-scan wiring after it has been committed:
+
+```powershell
+git revert --no-edit 9535116
+```
+
+(The uncommitted frontend redesign remains untouched by that revert.)
+
 To revert everything to the original v4.1 baseline (destructive):
 
 ```powershell
@@ -760,7 +813,8 @@ they need no network access and no API keys:
 # Next.js middleware, Envoy routing quirk, IIS ADS (~60 checks)
 $env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-403-bypass.ts
 
-# Scan accuracy: admin finder, SSO hints, sensitive files, backups (40 checks)
+# Scan accuracy: admin finder, SSO hints, sensitive files, backups,
+# canonical-host redirects, files-only custom paths (51 checks)
 $env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-scan-accuracy.ts
 
 # Recon accuracy: crawl, Wappalyzer signatures, wordlist data, dir listing (38 checks)
