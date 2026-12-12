@@ -27,6 +27,7 @@ Nothing here is imported by the app at runtime.
 | AI reasoning/schema upgrade (v5) | `0f48e5c` | `ec170d8` |
 | Sensitive-file scan wiring (both/files) | `12299d0` | `9535116` |
 | Live file-scan probe stream (terminal) | `01a2dfe` | `c349c27` |
+| Scheme-less host-prefixed wordlist paths | `c349c27` | `fde767b` |
 
 ## Baseline (403 bypasser & login intruder)
 
@@ -692,7 +693,7 @@ git revert --no-edit 9535116
 | --- | --- |
 | Baseline commit | `01a2dfe` — *docs(backup): record the file-scan wiring change set and revert path* |
 | Improvement commit | `c349c27` — *feat(scan): stream per-path file-scan probes to the live terminal* |
-| Verification harness | `scripts/e2e-scan-accuracy.ts` (56 checks) |
+| Verification harness | `scripts/e2e-scan-accuracy.ts` (58 checks) |
 | Engine | `server/src/functions/scan-sensitive-files.ts` |
 | Frontend | `src/hooks/useScan.ts` |
 
@@ -717,15 +718,20 @@ What this change set adds:
 - **Honest counters from the first event:** `scannedPaths`/`totalPaths` update
   on the initial `tested=0` progress event, so files-only mode never sits at
   `0/—` while the scanner is working.
-- **Harness growth (51 → 56 checks):** asserts one probe per scanned path, that
+- **Scheme-less host-prefixed entries** (`example.com/.env`,
+  `127.0.0.1/app/.env`) have the host stripped before probing, so a wordlist
+  pasted from a URL bar no longer turns into `/example.com/.env`. Follow-up
+  commit `fde767b`.
+- **Harness growth (51 → 58 checks):** asserts one probe per scanned path, that
   the verdict summary totals the scan, that a 403 file is reported as blocked
-  (not found), that an HTML page is rejected with a visible reason, and that
-  user paths appear within the first probe batch.
+  (not found), that an HTML page is rejected with a visible reason, that user
+  paths appear within the first probe batch, and that scheme-less host-prefixed
+  entries are normalised with no host/scheme leaking into probe paths.
 
 To revert **only** this probe-stream change after it has been committed:
 
 ```powershell
-git revert --no-edit c349c27
+git revert --no-edit c349c27 fde767b
 ```
 
 (The earlier file-scan wiring remains in place; only the live telemetry,
@@ -860,7 +866,7 @@ they need no network access and no API keys:
 $env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-403-bypass.ts
 
 # Scan accuracy: admin finder, SSO hints, sensitive files, backups,
-# canonical-host redirects, files-only custom paths, live probes (56 checks)
+# canonical-host redirects, files-only custom paths, live probes (58 checks)
 $env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-scan-accuracy.ts
 
 # Recon accuracy: crawl, Wappalyzer signatures, wordlist data, dir listing (38 checks)
