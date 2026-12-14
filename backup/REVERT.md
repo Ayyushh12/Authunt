@@ -29,6 +29,7 @@ Nothing here is imported by the app at runtime.
 | Live file-scan probe stream (terminal) | `01a2dfe` | `c349c27` |
 | Scheme-less host-prefixed wordlist paths | `c349c27` | `fde767b` |
 | Bounded terminal logs + committed live harness | `9c78822` | `1c41089` |
+| Intruder spray/replay + injection module | `2e2452b` | `462b58b` |
 
 ## Baseline (403 bypasser & login intruder)
 
@@ -780,6 +781,50 @@ To revert everything to the original v4.1 baseline (destructive):
 git reset --hard a6d7539
 ```
 
+## Intruder spray/replay + injection module
+
+| Item | Value |
+| --- | --- |
+| Baseline commit | `2e2452b` — *test(ui): cover the redesigned workbench and PDF report export* |
+| Improvement commit | `462b58b` — *feat(intruder): spray mode, lockout circuit breaker, replay confirmation, timing enumeration and injection module* |
+| Verification | `scripts/e2e-intruder.ts` (30 checks), `scripts/e2e-advanced-engine.ts` (56 checks) |
+| Files | `server/src/functions/login-intruder.ts`, `server/src/advanced/injection.ts`, `server/src/functions/advanced-engine.ts`, `src/components/scan/IntruderPanel.tsx`, `src/components/scan/advanced/AdvancedPanel.tsx` |
+
+What this change set adds:
+
+- **Password-spray mode.** Spray tries one password across every username
+  before moving to the next, which spreads the lockout budget instead of
+  exhausting one account. The password set is capped at eight and duplicate
+  credential pairs are removed before the run.
+- **Lockout circuit breaker.** An `account-locked` verdict stops the attack
+  immediately (even when `stopOnSuccess` is off), is counted in
+  `stats.lockoutDetected`, and is still reported as a finding.
+- **Replay confirmation.** A `login-success`, `mfa-required` or
+  `password-change-required` verdict is only marked `confirmed` when a second,
+  independent request reproduces it. If the replay does not reproduce the
+  signal, the row is suppressed (`match: false`, confidence capped below 50)
+  and the reason is kept in `confirmation`. A transport failure keeps the hit
+  but marks it unverified.
+- **Retry-After handling.** 429 responses are reported, adaptive throttling
+  engages, and the next batch waits for the larger of the configured delay or
+  the `Retry-After` value (hard-capped at five seconds).
+- **Timing username enumeration.** A median-absolute-deviation pass on
+  username-focused runs flags two or more slow outliers with baseline-sized
+  bodies as `username-enumeration`, labelled as a signal that needs manual
+  verification.
+- **SQLi/file-disclosure module (`injection`).** A new advanced module tests
+  URL parameters and GET form fields. A database error must be absent from the
+  untouched baseline and a random-parameter control; file disclosure must
+  return a known OS-file marker. Reflected payloads, generic 500 pages and WAF
+  blocks do not count. Time-based probes are opt-in and require two delayed
+  probes plus a `SLEEP(0)` control.
+
+To revert **only** this change after it has been committed:
+
+```powershell
+git revert --no-edit 462b58b
+```
+
 ## Isolated revert without touching other work
 
 `git revert 066c522` is the safest choice for this change set: it preserves
@@ -909,8 +954,11 @@ $env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-scan-accuracy.t
 # Recon accuracy: crawl, Wappalyzer signatures, wordlist data, dir listing (38 checks)
 $env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-recon-accuracy.ts
 
-# Advanced engine: 12 modules, false-positive traps + planted true positives (50 checks)
+# Advanced engine: 13 modules, false-positive traps + planted true positives (56 checks)
 $env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-advanced-engine.ts
+
+# Intruder: success/MFA/lockout/429/CSRF/JSON/spray/timing (30 checks)
+$env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-intruder.ts
 
 # AI layer: schemas, reasoning, cascade, breaker, cache, sanitizers, grounding (84 checks)
 $env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-ai.ts
@@ -939,7 +987,14 @@ duplicate-token CSRF bypass, empty CAPTCHA token, `X-Forwarded-For` and
 while **not** reporting the soft-404 shell, static assets, marketing "49",
 reflected SSTI, token-enforced forms, enforced CAPTCHA, strict rate limiter,
 strict WAF, wildcard CORS, public JWT endpoints, or a page that echoes every
-query key.
+query key. It must also confirm the planted SQL-error and `/etc/passwd`
+disclosures while **not** reporting a reflected quote, a reflected traversal or
+a clean page as injection.
+
+An intruder run must confirm a real credential with a replay, classify an MFA
+gate, stop on a lockout, suppress a one-shot success, respect 429/Retry-After,
+work through a rotating CSRF token and a JSON API, ignore a uniform failure
+page, spray password-first, and surface a timing enumeration signal.
 
 A recon-accuracy run must detect WordPress/Next.js/ASP.NET from real structural
 signals, must **not** detect a CMS from marketing copy, must find the robots,
