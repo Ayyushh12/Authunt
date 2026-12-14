@@ -386,6 +386,54 @@ response similarity stays high no matter which key is supplied.</p></body></html
 <body><h1>Mock CMS</h1></body></html>`);
     }
 
+    // ── Injection targets ────────────────────────────────────────────────
+    if (path === '/sqli') {
+      const id = url.searchParams.get('id') || '';
+      if (id.includes("'")) {
+        return send(res, 500, `<!doctype html><html><head><title>Database error</title></head><body>
+<h1>Database error</h1>
+<pre>You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version near '${id}' at line 1</pre>
+</body></html>`);
+      }
+      return send(res, 200, `<!doctype html><html><head><title>Product</title></head><body>
+<h1>Product 1</h1><p>Normal product page with pricing and stock information.</p></body></html>`);
+    }
+
+    if (path === '/safe-sqli') {
+      const id = url.searchParams.get('id') || '';
+      return send(res, 200, `<!doctype html><html><head><title>Search</title></head><body>
+<h1>Search results</h1><p>You searched for: ${id.replace(/[<>]/g, '')}</p>
+<p>No matching products were found.</p></body></html>`);
+    }
+
+    if (path === '/lfi') {
+      const file = url.searchParams.get('file') || '';
+      if (/etc\/passwd/i.test(file) || file.includes('etc/passwd')) {
+        return send(res, 200, 'root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n', {
+          'Content-Type': 'text/plain',
+        });
+      }
+      return send(res, 200, '<!doctype html><html><head><title>Document</title></head><body><h1>About</h1><p>Normal document.</p></body></html>');
+    }
+
+    if (path === '/lfi-safe') {
+      const file = url.searchParams.get('file') || '';
+      return send(res, 200, `<!doctype html><html><head><title>File viewer</title></head><body>
+<h1>File viewer</h1><p>Requested file: ${file.replace(/[<>]/g, '')}</p><p>File not found.</p></body></html>`);
+    }
+
+    if (path === '/form-sqli') {
+      const invoice = url.searchParams.get('invoiceno') || '';
+      if (invoice.includes("'")) {
+        return send(res, 500, `<!doctype html><html><head><title>Database error</title></head><body>
+<pre>SQLSTATE[42000]: Syntax error or access violation: near '${invoice}'</pre></body></html>`);
+      }
+      return send(res, 200, `<!doctype html><html><head><title>Invoice lookup</title></head><body>
+<h1>Invoice lookup</h1>
+<form method="GET" action="/form-sqli"><input type="text" name="invoiceno" value=""><button type="submit">Find</button></form>
+</body></html>`);
+    }
+
     if (path === '/admin') {
       const spoofed = ['x-forwarded-for', 'x-real-ip', 'x-client-ip', 'x-originating-ip', 'true-client-ip']
         .some(name => !!req.headers[name]);
@@ -607,6 +655,28 @@ async function main() {
       const lines = await runModule(handler, 'cms', `${origin}/cms`, { framework: 'wordpress', aggressiveness: 'high' });
       check('WordPress REST user exposure reported', has(lines, /\[HIGH\] WordPress REST API exposes user accounts/), lines.filter(l => /WordPress REST/.test(l)).join(' | '));
       check('GraphQL introspection requires a data shape', has(lines, /\[MEDIUM\] GraphQL introspection is enabled/), lines.filter(l => /GraphQL/.test(l)).join(' | '));
+    }
+
+    // ── Injection ──────────────────────────────────────────────────────────
+    console.log('\n[injection] database errors and OS-file content require a differential');
+    {
+      const sqli = await runModule(handler, 'injection', `${origin}/sqli?id=1`, {});
+      check('SQL error disclosure on an existing parameter is reported', has(sqli, /\[HIGH\] SQL error disclosure via "id"/), sqli.filter(l => /SQL|HIGH/.test(l)).join(' | '));
+
+      const safe = await runModule(handler, 'injection', `${origin}/safe-sqli?id=1`, {});
+      check('a reflected quote without a database error is not SQLi', !has(safe, /\[(?:HIGH|CRITICAL)\]/), safe.filter(l => /HIGH|CRITICAL|SQL/.test(l)).join(' | '));
+
+      const lfi = await runModule(handler, 'injection', `${origin}/lfi?file=about`, {});
+      check('local file disclosure returns a known OS-file marker', has(lfi, /\[CRITICAL\] Local file disclosure via "file"/), lfi.filter(l => /file|CRITICAL/.test(l)).join(' | '));
+
+      const lfiSafe = await runModule(handler, 'injection', `${origin}/lfi-safe?file=about`, {});
+      check('a reflected traversal without file content is not LFI', !has(lfiSafe, /\[(?:HIGH|CRITICAL)\]/), lfiSafe.filter(l => /HIGH|CRITICAL|traversal/.test(l)).join(' | '));
+
+      const form = await runModule(handler, 'injection', `${origin}/form-sqli`, {});
+      check('a GET form field is tested and a SQL error is reported', has(form, /\[HIGH\] SQL error disclosure via GET form field "invoiceno"/), form.join(' | '));
+
+      const quiet = await runModule(handler, 'injection', `${origin}/cms`, {});
+      check('a clean page produces no injection finding', !has(quiet, /\[(?:HIGH|CRITICAL)\]/), quiet.filter(l => /HIGH|CRITICAL/.test(l)).join(' | '));
     }
 
     // ── 403 early exit ─────────────────────────────────────────────────────

@@ -52,6 +52,14 @@ interface IntruderResult {
     requestHeaders?: Record<string, string>;
     curlCommand?: string;
     retryAfter?: number;
+    /** Credential pair that produced the verdict (used for confirmation replay). */
+    username?: string;
+    password?: string;
+    /** True only when a second, independent request reproduced the decisive signal. */
+    confirmed?: boolean;
+    confirmation?: string;
+    /** Conservative timing-based username-enumeration signal. */
+    timingAnomaly?: boolean;
 }
 
 interface IntruderStats {
@@ -87,6 +95,9 @@ interface IntruderStats {
     adaptiveThrottleActivated: boolean;
     elapsedMs: number;
     timedOut: boolean;
+    confirmedMatchCount: number;
+    lockoutDetected: boolean;
+    timingEnumerationSuspected: boolean;
 }
 
 // ──────────────────────────────────────────
@@ -1219,7 +1230,7 @@ function computeConfidence(
 // ──────────────────────────────────────────
 // ATTACK MODE GENERATORS
 // ──────────────────────────────────────────
-type AttackMode = 'sniper' | 'pitchfork' | 'cluster-bomb' | 'credential-stuffing';
+type AttackMode = 'sniper' | 'pitchfork' | 'cluster-bomb' | 'credential-stuffing' | 'spray';
 
 interface AttackPayload {
     username: string;
@@ -1288,9 +1299,38 @@ function generateAttackPayloads(
                 }
             }
             break;
+
+        case 'spray': {
+            // Password spraying: one password against every username before
+            // moving to the next password. This spreads the lockout budget
+            // across accounts instead of burning one account with hundreds of
+            // guesses. The password list is deliberately small.
+            const users = wordlist.length > 0 ? wordlist : [staticUsername || 'admin'];
+            const passwords = (wordlist2.length > 0 ? wordlist2 : [staticPassword || 'password']).slice(0, 8);
+            for (const pass of passwords) {
+                for (const user of users) {
+                    payloads.push({
+                        username: user,
+                        password: pass,
+                        rawPayload: user,
+                        rawPayload2: pass,
+                    });
+                }
+            }
+            break;
+        }
     }
 
-    return payloads;
+    // Deduplicate identical credential pairs while preserving order. A combo
+    // list copied from a breach dump often repeats the same pair hundreds of
+    // times; replaying duplicates only burns lockout budget.
+    const seen = new Set<string>();
+    return payloads.filter(payload => {
+        const key = `${payload.username}\u0000${payload.password}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+    });
 }
 
 // ──────────────────────────────────────────
@@ -1374,9 +1414,9 @@ export const handler = async (req: Request): Promise<Response> => {
         );
     }
 
-    if (!['sniper', 'pitchfork', 'cluster-bomb', 'credential-stuffing'].includes(attackMode)) {
+    if (!['sniper', 'pitchfork', 'cluster-bomb', 'credential-stuffing', 'spray'].includes(attackMode)) {
         return new Response(
-            JSON.stringify({ error: 'attackMode must be sniper, pitchfork, cluster-bomb, or credential-stuffing' }),
+            JSON.stringify({ error: 'attackMode must be sniper, pitchfork, cluster-bomb, credential-stuffing, or spray' }),
             { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
         );
     }
@@ -1451,7 +1491,12 @@ export const handler = async (req: Request): Promise<Response> => {
                 // ── STEP 2: Generate wordlist(s) ──
                 let wordlist: string[] = payloads && Array.isArray(payloads) && payloads.length > 0
                     ? payloads.map((value: unknown) => String(value))
-                    : await generateSmartWordlist(target.hostname, username, payloadMode, aiPrompt);
+                    : await generateSmartWordlist(
+                        target.hostname,
+                        username,
+                        attackMode === 'spray' ? 'usernames' : payloadMode,
+                        aiPrompt,
+                    );
 
                 let wordlist2Items: string[] = payloads2 && Array.isArray(payloads2) && payloads2.length > 0
                     ? payloads2.map((value: unknown) => String(value))
@@ -1468,6 +1513,19 @@ export const handler = async (req: Request): Promise<Response> => {
                         payloadMode === 'passwords' ? 'usernames' : 'passwords',
                         aiPrompt,
                     );
+                }
+
+                if (attackMode === 'spray') {
+                    // In spray mode list 1 is always the username set and list 2
+                    // is a deliberately small password set. Ignore the generic
+                    // payloadMode toggle so a user who left it on "passwords"
+                    // does not accidentally spray passwords as usernames.
+                    if (wordlist.length === 0) {
+                        wordlist = await generateSmartWordlist(target.hostname, username, 'usernames', aiPrompt);
+                    }
+                    if (wordlist2Items.length === 0) {
+                        wordlist2Items = await generateSmartWordlist(target.hostname, username, 'passwords', aiPrompt);
+                    }
                 }
 
                 let attackPayloads = generateAttackPayloads(
@@ -1582,8 +1640,8 @@ export const handler = async (req: Request): Promise<Response> => {
                     if (Date.now() >= overallDeadline) break;
 
                     const marker = `authunt_invalid_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 8)}`;
-                    const baselineUser = payloadMode === 'usernames' ? marker : (username || 'admin');
-                    const baselinePass = payloadMode === 'passwords' ? marker : 'invalidpassword_baseline';
+                    const baselineUser = (payloadMode === 'usernames' || attackMode === 'spray') ? marker : (username || 'admin');
+                    const baselinePass = (payloadMode === 'passwords' || attackMode === 'spray') ? marker : 'invalidpassword_baseline';
 
                     const attempt = await sendAttempt(baselineUser, baselinePass);
                     if (attempt.response) {
@@ -1656,6 +1714,9 @@ export const handler = async (req: Request): Promise<Response> => {
                 let adaptiveThrottleActivated = false;
                 let timedOut = false;
                 let stopReason = '';
+                let lockoutDetected = false;
+                let lockoutHits = 0;
+                let timingEnumerationSuspected = false;
 
                 let customMatchRe: RegExp | null = null;
                 let customNegativeRe: RegExp | null = null;
@@ -1700,6 +1761,8 @@ export const handler = async (req: Request): Promise<Response> => {
                                 isWafBlocked: false,
                                 requestUrl: actualAction,
                                 requestMethod: actualMethod,
+                                username: processedUsername,
+                                password: processedPassword,
                             };
                         }
 
@@ -1729,6 +1792,8 @@ export const handler = async (req: Request): Promise<Response> => {
                                 requestMethod: actualMethod,
                                 requestHeaders,
                                 curlCommand: buildCurl(attempt.requestUrl, actualMethod, requestHeaders, attempt.body),
+                                username: processedUsername,
+                                password: processedPassword,
                             };
                         }
 
@@ -1809,6 +1874,8 @@ export const handler = async (req: Request): Promise<Response> => {
                             requestHeaders,
                             curlCommand: buildCurl(attempt.requestUrl, actualMethod, requestHeaders, attempt.body),
                             retryAfter: matchResult.retryAfter,
+                            username: processedUsername,
+                            password: processedPassword,
                         };
                     }));
 
@@ -1816,6 +1883,15 @@ export const handler = async (req: Request): Promise<Response> => {
                         results.push(result);
                         findingCounts[result.findingType] = (findingCounts[result.findingType] || 0) + 1;
                         send('result', result);
+                    }
+
+                    // A lockout is a hard stop: continuing would only deepen the
+                    // lockout and burn the remaining budget on meaningless 423/403
+                    // responses. The lockout itself is still reported.
+                    const lockedInBatch = batchResults.filter(r => r.findingType === 'account-locked').length;
+                    if (lockedInBatch > 0) {
+                        lockoutHits += lockedInBatch;
+                        lockoutDetected = true;
                     }
 
                     // Adaptive throttling on rate-limit / WAF blocks.
@@ -1854,9 +1930,163 @@ export const handler = async (req: Request): Promise<Response> => {
                         }
                     }
 
-                    if (i + batchSize < attackPayloads.length && actualDelay > 0) {
-                        const jitter = actualDelay * 0.3 * (Math.random() * 2 - 1);
-                        await new Promise(resolve => setTimeout(resolve, Math.max(0, actualDelay + jitter)));
+                    if (lockoutDetected) {
+                        stopReason = 'lockout';
+                        break;
+                    }
+
+                    if (i + batchSize < attackPayloads.length) {
+                        // Honour Retry-After when the server sends one; otherwise
+                        // use the configured delay. Hard-capped so a hostile
+                        // header cannot stall the whole run.
+                        const retryWait = Math.max(0, ...batchResults.map(r => (Number(r.retryAfter) || 0) * 1000));
+                        const waitMs = Math.min(Math.max(actualDelay, retryWait), 5000);
+                        if (waitMs > 0) {
+                            const jitter = waitMs * 0.3 * (Math.random() * 2 - 1);
+                            await new Promise(resolve => setTimeout(resolve, Math.max(0, waitMs + jitter)));
+                        }
+                    }
+                }
+
+                // ── STEP 5b: Confirmation replay ──
+                // A decisive verdict is only "confirmed" when a second,
+                // independent request reproduces it. This filters flaky or
+                // one-shot positives (rotating A/B buckets, transitional WAF
+                // pages, captcha interstitials) without guessing.
+                const decisiveTypes: FindingType[] = ['login-success', 'mfa-required', 'password-change-required'];
+                const confirmTargets = results
+                    .filter(r => decisiveTypes.includes(r.findingType) && r.confidence >= 50 && typeof r.username === 'string' && typeof r.password === 'string')
+                    .slice(0, 5);
+
+                if (confirmTargets.length > 0) {
+                    if (lockoutDetected) {
+                        for (const target of confirmTargets) {
+                            target.confirmed = undefined;
+                            target.confirmation = 'Replay skipped: an account lockout was detected, so a second attempt could deepen it.';
+                        }
+                        send('progress', {
+                            phase: 'confirmed',
+                            message: 'Confirmation replay skipped because an account lockout was detected.',
+                            tested: results.length,
+                            total: attackPayloads.length,
+                        });
+                    } else {
+                    send('progress', {
+                        phase: 'confirming',
+                        message: `Replaying ${confirmTargets.length} candidate hit(s) to confirm reproducibility...`,
+                        tested: results.length,
+                        total: attackPayloads.length,
+                    });
+
+                    for (const target of confirmTargets) {
+                        if (Date.now() >= overallDeadline - 1500) {
+                            target.confirmed = false;
+                            target.confirmation = 'Replay skipped: time budget exhausted.';
+                            continue;
+                        }
+
+                        let replayVerdict: MatchComputation | null = null;
+                        let replayError = '';
+                        try {
+                            const replay = await sendAttempt(target.username!, target.password!);
+                            if (!replay.response) {
+                                replayError = 'Replay request failed (network or timeout).';
+                            } else {
+                                replayVerdict = computeConfidence(
+                                    {
+                                        status: replay.response.status,
+                                        body: replay.response.body,
+                                        responseTime: replay.response.responseTime,
+                                        location: replay.response.location,
+                                        headers: replay.response.headers,
+                                    },
+                                    baselineProfile,
+                                    successIndicatorsList,
+                                    failureIndicatorsList,
+                                    avgBaselineTime,
+                                    Number(responseTimeThreshold) || 0,
+                                    customMatchRe,
+                                    customNegativeRe,
+                                    grepPatterns,
+                                );
+                            }
+                        } catch {
+                            replayError = 'Replay request threw an error.';
+                        }
+
+                        if (replayVerdict && decisiveTypes.includes(replayVerdict.findingType) && replayVerdict.confidence >= 50) {
+                            target.confirmed = true;
+                            target.confirmation = `Replay reproduced ${replayVerdict.findingType} (confidence ${replayVerdict.confidence}%).`;
+                            for (const signal of replayVerdict.signals) {
+                                if (!target.matchSignals.includes(signal)) target.matchSignals.push(`Replay: ${signal}`);
+                            }
+                        } else if (replayVerdict) {
+                            // The first response looked decisive but the replay did
+                            // not reproduce it: suppress it instead of shipping a
+                            // false positive.
+                            target.confirmed = false;
+                            target.confirmation = `Replay did not reproduce the signal (got ${replayVerdict.findingType}, confidence ${replayVerdict.confidence}%).`;
+                            target.match = false;
+                            target.confidence = Math.min(target.confidence, 49);
+                            target.confidenceLevel = 'LOW';
+                            target.matchSignals.push('Suppressed: the decisive response was not reproducible on a second request.');
+                        } else {
+                            // A transport failure is not evidence of a false
+                            // positive; keep the hit but mark it unconfirmed.
+                            target.confirmed = false;
+                            target.confirmation = replayError;
+                            target.matchSignals.push(`Unconfirmed: ${replayError}`);
+                        }
+                    }
+
+                    const confirmedNow = confirmTargets.filter(t => t.confirmed).length;
+                    send('progress', {
+                        phase: 'confirmed',
+                        message: `${confirmedNow}/${confirmTargets.length} candidate hit(s) reproduced on replay.`,
+                        tested: results.length,
+                        total: attackPayloads.length,
+                    });
+                    }
+                }
+
+                // ── STEP 5c: Conservative timing enumeration ──
+                // Only for username-focused runs. We use median absolute
+                // deviation so a generally slow site does not create outliers,
+                // and require at least two outliers with near-identical bodies.
+                if (payloadMode === 'usernames' && !lockoutDetected) {
+                    const measurable = results.filter(r =>
+                        r.responseTime > 0 &&
+                        !r.isRateLimited &&
+                        !r.isWafBlocked &&
+                        r.findingType === 'none' &&
+                        !r.match);
+                    if (measurable.length >= 4) {
+                        const times = measurable.map(r => r.responseTime);
+                        const median = computeMedian(times);
+                        const mad = computeMedian(times.map(t => Math.abs(t - median)));
+                        const cutoff = median + Math.max(600, mad * 4);
+                        const lengthTolerance = Math.max(baselineProfile.stdDevLength * 3, baselineProfile.medianLength * 0.15);
+                        const outliers = measurable.filter(r => r.responseTime >= cutoff &&
+                            r.contentLength > 0 &&
+                            Math.abs(r.contentLength - baselineProfile.medianLength) <= lengthTolerance);
+                        const maxAllowed = Math.max(2, Math.ceil(measurable.length * 0.34));
+                        if (outliers.length >= 2 && outliers.length <= maxAllowed) {
+                            timingEnumerationSuspected = true;
+                            findingCounts['none'] = Math.max(0, (findingCounts['none'] || 0) - outliers.length);
+                            for (const result of outliers) {
+                                result.timingAnomaly = true;
+                                result.findingType = 'username-enumeration';
+                                result.confidence = Math.max(result.confidence, 50);
+                                result.confidenceLevel = result.confidence >= 80 ? 'HIGH' : 'MEDIUM';
+                                result.match = true;
+                                result.matchSignals = [
+                                    ...result.matchSignals,
+                                    `Timing outlier: ${result.responseTime}ms vs median ${Math.round(median)}ms across ${measurable.length} attempts (MAD ${Math.round(mad)}ms).`,
+                                    'Body and status matched the failure baseline, so this is a timing-side-channel signal and should be manually verified.',
+                                ];
+                                findingCounts['username-enumeration'] = (findingCounts['username-enumeration'] || 0) + 1;
+                            }
+                        }
                     }
                 }
 
@@ -1914,9 +2144,12 @@ export const handler = async (req: Request): Promise<Response> => {
                     adaptiveThrottleActivated,
                     elapsedMs: Date.now() - scanStartedAt,
                     timedOut,
+                    confirmedMatchCount: results.filter(r => r.confirmed).length,
+                    lockoutDetected,
+                    timingEnumerationSuspected,
                 };
 
-                console.log(`[Intruder] Complete: ${results.length} tested | matches ${matches.length} | HIGH ${highConfidence.length} | stop: ${stopReason || 'done'}`);
+                console.log(`[Intruder] Complete: ${results.length} tested | matches ${matches.length} | confirmed ${results.filter(r => r.confirmed).length} | lockout hits ${lockoutHits} | HIGH ${highConfidence.length} | stop: ${stopReason || 'done'}`);
 
                 send('complete', { results, stats, stopReason: stopReason || undefined });
             } catch (error) {

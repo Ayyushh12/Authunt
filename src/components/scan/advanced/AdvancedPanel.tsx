@@ -25,6 +25,8 @@ import {
   DocumentKey20Filled,
   ArrowRouting20Regular,
   ArrowRouting20Filled,
+  Code20Regular,
+  Code20Filled,
   ChevronRight16Regular,
 } from '@fluentui/react-icons';
 import { cn } from '@/lib/utils';
@@ -187,6 +189,19 @@ const advancedFeatures: FeatureInfo[] = [
       'TRACE needs a canary echo, SSTI needs evaluated output, and open redirect needs an off-origin Location that a control value does not produce.',
     note: 'PUT/DELETE/PATCH/POST are sent to a random non-existent path so real data cannot be modified.',
   },
+  {
+    id: 'injection',
+    name: 'SQLi & File Disclosure',
+    icon: Code20Regular,
+    activeIcon: Code20Filled,
+    category: 'Injection',
+    desc: 'Database-error and known-file-content proof on URL parameters and GET form fields',
+    tags: ['SQL error', 'LFI', 'Traversal', 'GET forms'],
+    budget: '≤45s',
+    evidence:
+      'A database error must be absent from the untouched baseline and a random-parameter control. File disclosure must return a known OS-file marker. Reflected payloads, generic 500 pages and WAF blocks do not count.',
+    note: 'Time-based blind probes are opt-in only and require two delayed probes plus a SLEEP(0) control. Destructive POST forms are never submitted.',
+  },
 ];
 
 export function AdvancedPanel() {
@@ -206,7 +221,7 @@ export function AdvancedPanel() {
               Advanced Security Engine
             </h2>
             <p className="text-[12px] text-muted-foreground truncate">
-              12 calibrated modules · evidence-gated validation
+              13 calibrated modules · evidence-gated validation
             </p>
           </div>
         </div>

@@ -18,6 +18,7 @@ import { runRateLimit } from '../advanced/ratelimit.js';
 import { runCaptchaDetector } from '../advanced/captcha.js';
 import { runJwtDetector } from '../advanced/jwt.js';
 import { runLogger } from '../advanced/logger.js';
+import { runInjectionScanner } from '../advanced/injection.js';
 
 type ModuleFn = (target: Target, log: LogFn, options: Record<string, any>) => Promise<void>;
 
@@ -34,6 +35,7 @@ const MODULES: Record<string, ModuleFn> = {
   captcha: runCaptchaDetector,
   jwt: runJwtDetector,
   logger: runLogger,
+  injection: runInjectionScanner,
 };
 
 function normalizeOptions(featureId: string, options: Record<string, any>): Record<string, any> {

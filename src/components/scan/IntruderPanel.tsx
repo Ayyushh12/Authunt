@@ -74,6 +74,11 @@ interface IntruderResult {
   requestMethod?: string;
   curlCommand?: string;
   retryAfter?: number;
+  username?: string;
+  password?: string;
+  confirmed?: boolean;
+  confirmation?: string;
+  timingAnomaly?: boolean;
 }
 
 interface IntruderStats {
@@ -109,9 +114,12 @@ interface IntruderStats {
   adaptiveThrottleActivated: boolean;
   elapsedMs?: number;
   timedOut?: boolean;
+  confirmedMatchCount?: number;
+  lockoutDetected?: boolean;
+  timingEnumerationSuspected?: boolean;
 }
 
-type AttackMode = 'sniper' | 'pitchfork' | 'cluster-bomb' | 'credential-stuffing';
+type AttackMode = 'sniper' | 'pitchfork' | 'cluster-bomb' | 'credential-stuffing' | 'spray';
 type PayloadRule =
   | 'none'
   | 'url-encode'
@@ -184,6 +192,13 @@ const ATTACK_MODES: {
     icon: PersonKey16Regular,
     activeIcon: PersonKey16Filled,
     desc: 'Combo list (user:pass)',
+  },
+  {
+    id: 'spray',
+    label: 'Password Spray',
+    icon: PersonKey16Regular,
+    activeIcon: PersonKey16Filled,
+    desc: 'One password across many users',
   },
 ];
 
@@ -272,7 +287,7 @@ export function IntruderPanel() {
     };
   }, []);
 
-  const needsSecondList = attackMode === 'pitchfork' || attackMode === 'cluster-bomb';
+  const needsSecondList = attackMode === 'pitchfork' || attackMode === 'cluster-bomb' || attackMode === 'spray';
   const isComboMode = attackMode === 'credential-stuffing';
 
   const runIntruder = useCallback(async () => {
@@ -475,6 +490,9 @@ export function IntruderPanel() {
       if (s?.findingCounts?.['account-locked']) {
         toast.warning('Account lockout detected — execution halted to prevent further lockouts');
       }
+      if (s?.timingEnumerationSuspected) {
+        toast.warning('Timing side channel suggests username enumeration — verify manually');
+      }
       if (s?.truncated) {
         toast.info(`Payload list capped at ${s.totalPlanned} requests`);
       }
@@ -577,6 +595,8 @@ export function IntruderPanel() {
         'Time(ms)',
         'Confidence',
         'Level',
+        'Finding',
+        'Confirmed',
         'Redirect',
         'Signals',
         'WAF',
@@ -591,6 +611,8 @@ export function IntruderPanel() {
           r.responseTime,
           r.confidence,
           r.confidenceLevel,
+          r.findingType || 'none',
+          r.confirmed === true ? 'Yes' : r.confirmed === false ? 'No' : 'Not replayed',
           `"${r.redirectUrl || ''}"`,
           `"${(r.matchSignals || []).join('; ')}"`,
           r.isWafBlocked ? 'Yes' : 'No',
@@ -1095,6 +1117,12 @@ export function IntruderPanel() {
                     placeholder={'password123\nadmin123\nletmein'}
                     className="w-full h-28 bg-[var(--surface-control)] border border-[var(--border-control)] rounded-md p-3 text-[12px] font-mono text-foreground placeholder:text-muted-foreground/50 resize-none focus:outline-none focus:border-[var(--accent-indicator)] custom-scrollbar"
                   />
+                  {attackMode === 'spray' && (
+                    <p className="text-[11.5px] text-muted-foreground mt-1.5">
+                      Spray uses the first 8 passwords and tries each one across every username before
+                      moving on, so one account is not burned through. A lockout stops the run.
+                    </p>
+                  )}
                 </div>
               )}
 
@@ -1728,6 +1756,23 @@ const IntruderResultRow = React.memo(
             </span>
           )}
 
+          {result.confirmed === true && (
+            <span
+              className="px-1.5 py-0.5 rounded text-[11.5px] font-medium border shrink-0 bg-success/12 text-success border-success/25"
+              title={result.confirmation || 'Reproduced on a second request'}
+            >
+              Confirmed
+            </span>
+          )}
+          {result.confirmed === false && (
+            <span
+              className="px-1.5 py-0.5 rounded text-[11.5px] font-medium border shrink-0 bg-warning/12 text-warning border-warning/25"
+              title={result.confirmation || 'Not reproducible'}
+            >
+              {result.match ? 'Unverified' : 'Suppressed'}
+            </span>
+          )}
+
           <span className="text-[12.5px] font-mono text-foreground truncate min-w-0 max-w-[180px]">
             {result.payload}
           </span>
@@ -1832,6 +1877,20 @@ const IntruderResultRow = React.memo(
                     ({result.authState})
                   </span>
                 )}
+              </div>
+            )}
+
+            {result.confirmation && (
+              <div
+                className={cn(
+                  'flex items-start gap-2 px-2.5 py-1.5 rounded border text-[11.5px]',
+                  result.confirmed
+                    ? 'bg-success/10 border-success/25 text-success'
+                    : 'bg-warning/10 border-warning/25 text-warning'
+                )}
+              >
+                <CheckmarkCircle16Filled className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span className="wrap-safe">{result.confirmation}</span>
               </div>
             )}
 
