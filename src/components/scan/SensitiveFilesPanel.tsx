@@ -1,6 +1,26 @@
 import { SensitiveFileResult } from '@/types/scan';
 import { cn } from '@/lib/utils';
-import { FileWarning, AlertTriangle, Copy, ExternalLink, Check, XCircle } from 'lucide-react';
+import {
+  DocumentLock20Regular,
+  ErrorCircle16Filled,
+  Warning16Filled,
+  Warning16Regular,
+  Info16Regular,
+  ShieldCheckmark16Filled,
+  Copy16Regular,
+  Open16Regular,
+  Checkmark16Regular,
+  DismissCircle16Regular,
+  ChevronUp16Regular,
+  ChevronDown16Regular,
+  Key16Regular,
+  Database16Regular,
+  FolderZip16Regular,
+  Settings16Regular,
+  DocumentText16Regular,
+  Code16Regular,
+  Document16Regular,
+} from '@fluentui/react-icons';
 import { Button } from '@/components/ui/button';
 import { toast } from 'sonner';
 import { useState } from 'react';
@@ -12,11 +32,11 @@ interface SensitiveFilesPanelProps {
 
 export function SensitiveFilesPanel({ files }: SensitiveFilesPanelProps) {
   const [openSeverities, setOpenSeverities] = useState<Set<string>>(new Set(['critical', 'high']));
-  
-  const criticalFiles = files.filter(f => f.severity === 'critical');
-  const highFiles = files.filter(f => f.severity === 'high');
-  const mediumFiles = files.filter(f => f.severity === 'medium');
-  const lowFiles = files.filter(f => f.severity === 'low');
+
+  const criticalFiles = files.filter((f) => f.severity === 'critical');
+  const highFiles = files.filter((f) => f.severity === 'high');
+  const mediumFiles = files.filter((f) => f.severity === 'medium');
+  const lowFiles = files.filter((f) => f.severity === 'low');
 
   const copyUrl = (url: string) => {
     navigator.clipboard.writeText(url);
@@ -24,13 +44,10 @@ export function SensitiveFilesPanel({ files }: SensitiveFilesPanelProps) {
   };
 
   const toggleSeverity = (severity: string) => {
-    setOpenSeverities(prev => {
+    setOpenSeverities((prev) => {
       const next = new Set(prev);
-      if (next.has(severity)) {
-        next.delete(severity);
-      } else {
-        next.add(severity);
-      }
+      if (next.has(severity)) next.delete(severity);
+      else next.add(severity);
       return next;
     });
   };
@@ -38,49 +55,51 @@ export function SensitiveFilesPanel({ files }: SensitiveFilesPanelProps) {
   const getSeverityStyles = (severity: SensitiveFileResult['severity']) => {
     switch (severity) {
       case 'critical':
-        return 'bg-red-500/10 border-red-500/30 text-red-400';
+        return 'bg-destructive/8 border-destructive/25 text-destructive';
       case 'high':
-        return 'bg-orange-500/10 border-orange-500/30 text-orange-400';
+        return 'bg-warning/10 border-warning/25 text-warning';
       case 'medium':
-        return 'bg-amber-500/10 border-amber-500/30 text-amber-400';
+        return 'bg-warning/6 border-warning/15 text-warning';
       case 'low':
-        return 'bg-slate-500/10 border-slate-500/30 text-slate-400';
+        return 'bg-[var(--surface-control)] border-[var(--border-card)] text-muted-foreground';
     }
   };
 
   const getSeverityHeaderStyles = (severity: SensitiveFileResult['severity']) => {
     switch (severity) {
-      case 'critical': return 'text-red-400';
-      case 'high': return 'text-orange-400';
-      case 'medium': return 'text-amber-400';
-      case 'low': return 'text-slate-400';
+      case 'critical':
+        return 'text-destructive';
+      case 'high':
+      case 'medium':
+        return 'text-warning';
+      case 'low':
+        return 'text-muted-foreground';
     }
   };
 
-  const getCategoryIcon = (category: SensitiveFileResult['category']) => {
+  const renderCategoryIcon = (category: SensitiveFileResult['category']) => {
     switch (category) {
       case 'credentials':
+        return <Key16Regular className="w-3.5 h-3.5 shrink-0" />;
       case 'git':
-        return '🔐';
-      case 'database':
-        return '🗄️';
-      case 'backup':
-        return '📦';
-      case 'config':
-        return '⚙️';
-      case 'log':
-        return '📋';
       case 'source':
-        return '💻';
+        return <Code16Regular className="w-3.5 h-3.5 shrink-0" />;
+      case 'database':
+        return <Database16Regular className="w-3.5 h-3.5 shrink-0" />;
+      case 'backup':
+        return <FolderZip16Regular className="w-3.5 h-3.5 shrink-0" />;
+      case 'config':
+        return <Settings16Regular className="w-3.5 h-3.5 shrink-0" />;
+      case 'log':
+        return <DocumentText16Regular className="w-3.5 h-3.5 shrink-0" />;
       default:
-        return '📄';
+        return <Document16Regular className="w-3.5 h-3.5 shrink-0" />;
     }
   };
 
-  // Validation display for files
   const getValidationDisplay = (file: SensitiveFileResult) => {
     const confidence = file.confidenceScore || 0;
-    const checks = [
+    return [
       { label: `Verified ${confidence ? `${confidence}%` : ''}`.trim(), active: file.isValid && confidence >= 45 },
       { label: `Entropy ${file.entropy?.toFixed(1) ?? '?'}`, active: (file.entropy || 0) > 3 },
       {
@@ -88,79 +107,86 @@ export function SensitiveFilesPanel({ files }: SensitiveFilesPanelProps) {
         active: !!file.mimeType && !file.mimeType.includes('text/html'),
       },
     ];
-    return checks;
   };
 
   if (files.length === 0) {
     return (
-      <div className="glass-card p-4 shrink-0">
-        <h3 className="text-xs font-medium text-foreground mb-3 flex items-center gap-2">
-          <FileWarning className="w-3.5 h-3.5 text-primary" />
-          Sensitive Files
-        </h3>
+      <section className="win-card p-4 shrink-0">
+        <h2 className="text-[13px] font-semibold text-foreground mb-3 flex items-center gap-2">
+          <DocumentLock20Regular className="w-4 h-4 text-[var(--accent-text)]" />
+          Sensitive files
+        </h2>
         <div className="flex flex-col items-center justify-center py-6 text-center">
-          <div className="w-8 h-8 rounded-full bg-success/10 flex items-center justify-center mb-2">
-            <Check className="w-4 h-4 text-success" />
+          <div className="w-8 h-8 rounded-lg border border-success/25 bg-success/10 flex items-center justify-center mb-2">
+            <ShieldCheckmark16Filled className="w-4 h-4 text-success" />
           </div>
-          <p className="text-xs text-muted-foreground">No exposed files detected</p>
+          <p className="text-[12.5px] text-muted-foreground">No exposed files detected</p>
         </div>
-      </div>
+      </section>
     );
   }
 
   const renderFileCard = (file: SensitiveFileResult, idx: number) => {
     const validations = getValidationDisplay(file);
-    
+
     return (
       <div
         key={`${file.path}-${idx}`}
-        className={cn(
-          "p-2.5 rounded-lg border animate-slide-up",
-          getSeverityStyles(file.severity)
-        )}
+        className={cn('p-2.5 rounded-lg border animate-row-enter', getSeverityStyles(file.severity))}
       >
         <div className="flex items-start justify-between gap-2">
           <div className="flex-1 min-w-0">
-            <div className="flex items-center gap-2">
-              <span className="text-sm">{getCategoryIcon(file.category)}</span>
-              <code className="text-xs font-mono truncate">{file.path}</code>
+            <div className="flex items-center gap-1.5">
+              {renderCategoryIcon(file.category)}
+              <code className="text-[12px] font-mono text-foreground truncate">{file.path}</code>
             </div>
-            <p className="text-[10px] mt-1 opacity-80">{file.validationReason}</p>
-            
-            {/* Validation signals */}
+            <p className="text-[11.5px] text-muted-foreground mt-1">{file.validationReason}</p>
+
             <div className="flex flex-wrap gap-1 mt-1.5">
               {validations.map((v, i) => (
-                <span key={i} className={cn(
-                  "inline-flex items-center gap-0.5 px-1 py-0.5 rounded text-[9px]",
-                  v.active ? "bg-success/10 text-success" : "bg-muted/20 text-muted-foreground"
-                )}>
-                  {v.active ? <Check className="w-2 h-2" /> : <XCircle className="w-2 h-2" />}
+                <span
+                  key={i}
+                  className={cn(
+                    'inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11.5px]',
+                    v.active ? 'bg-success/10 text-success' : 'bg-[var(--surface-control)] text-muted-foreground'
+                  )}
+                >
+                  {v.active ? (
+                    <Checkmark16Regular className="w-3 h-3" />
+                  ) : (
+                    <DismissCircle16Regular className="w-3 h-3" />
+                  )}
                   {v.label}
                 </span>
               ))}
             </div>
-            
-            <div className="flex items-center gap-3 mt-1.5 text-[9px] opacity-70">
+
+            <div className="flex items-center gap-3 mt-1.5 text-[11.5px] font-mono tabular-nums text-muted-foreground">
               <span>HTTP {file.statusCode}</span>
               <span>{(file.contentLength / 1024).toFixed(1)} KB</span>
             </div>
           </div>
-          <div className="flex items-center gap-1 shrink-0">
+
+          <div className="flex items-center gap-0.5 shrink-0">
             <Button
+              type="button"
               variant="ghost"
               size="icon"
-              className="h-6 w-6"
+              className="h-6 w-6 text-muted-foreground hover:text-foreground"
               onClick={() => copyUrl(file.url)}
+              aria-label="Copy URL"
             >
-              <Copy className="w-3 h-3" />
+              <Copy16Regular className="w-3.5 h-3.5" />
             </Button>
             <Button
+              type="button"
               variant="ghost"
               size="icon"
-              className="h-6 w-6"
-              onClick={() => window.open(file.url, '_blank')}
+              className="h-6 w-6 text-muted-foreground hover:text-foreground"
+              onClick={() => window.open(file.url, '_blank', 'noopener,noreferrer')}
+              aria-label="Open URL"
             >
-              <ExternalLink className="w-3 h-3" />
+              <Open16Regular className="w-3.5 h-3.5" />
             </Button>
           </div>
         </div>
@@ -168,29 +194,40 @@ export function SensitiveFilesPanel({ files }: SensitiveFilesPanelProps) {
     );
   };
 
-  const renderSeverityGroup = (groupFiles: SensitiveFileResult[], severity: SensitiveFileResult['severity'], title: string) => {
+  const renderSeverityGroup = (
+    groupFiles: SensitiveFileResult[],
+    severity: SensitiveFileResult['severity'],
+    title: string
+  ) => {
     if (groupFiles.length === 0) return null;
     const isOpen = openSeverities.has(severity);
-    
+
     return (
       <Collapsible open={isOpen} onOpenChange={() => toggleSeverity(severity)}>
         <CollapsibleTrigger className="w-full">
-          <div className={cn(
-            "flex items-center justify-between px-2 py-1.5 rounded-md hover:bg-accent/30 transition-colors",
-            getSeverityHeaderStyles(severity)
-          )}>
-            <div className="flex items-center gap-2 text-xs font-medium">
-              <AlertTriangle className="w-3 h-3" />
-              {title} ({groupFiles.length})
+          <div
+            className={cn(
+              'flex items-center justify-between px-2 py-1.5 rounded-md hover:bg-[var(--surface-subtle-hover)] transition-colors',
+              getSeverityHeaderStyles(severity)
+            )}
+          >
+            <div className="flex items-center gap-2 text-[12px] font-medium">
+              {severity === 'critical' ? (
+                <ErrorCircle16Filled className="w-3.5 h-3.5" />
+              ) : severity === 'high' ? (
+                <Warning16Filled className="w-3.5 h-3.5" />
+              ) : severity === 'medium' ? (
+                <Warning16Regular className="w-3.5 h-3.5" />
+              ) : (
+                <Info16Regular className="w-3.5 h-3.5" />
+              )}
+              <span>{title}</span>
+              <span className="font-mono tabular-nums text-[11.5px] opacity-80">({groupFiles.length})</span>
             </div>
             {isOpen ? (
-              <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 15l7-7 7 7" />
-              </svg>
+              <ChevronUp16Regular className="w-3.5 h-3.5" />
             ) : (
-              <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
-              </svg>
+              <ChevronDown16Regular className="w-3.5 h-3.5" />
             )}
           </div>
         </CollapsibleTrigger>
@@ -202,26 +239,30 @@ export function SensitiveFilesPanel({ files }: SensitiveFilesPanelProps) {
   };
 
   return (
-    <div className="glass-card p-4 shrink-0 max-h-[350px] overflow-hidden flex flex-col">
-      <h3 className="text-xs font-medium text-foreground mb-3 flex items-center gap-2 shrink-0">
-        <AlertTriangle className="w-3.5 h-3.5 text-warning" />
-        Sensitive Files
-        <span className={cn(
-          "ml-auto px-2 py-0.5 rounded-full text-[10px] font-medium",
-          criticalFiles.length > 0 ? "bg-destructive/20 text-destructive" : 
-          highFiles.length > 0 ? "bg-warning/20 text-warning" :
-          "bg-warning/10 text-warning"
-        )}>
+    <section className="win-card p-4 shrink-0 max-h-[360px] overflow-hidden flex flex-col">
+      <div className="flex items-center justify-between mb-3 shrink-0">
+        <h2 className="text-[13px] font-semibold text-foreground flex items-center gap-2">
+          <DocumentLock20Regular className="w-4 h-4 text-warning" />
+          Sensitive files
+        </h2>
+        <span
+          className={cn(
+            'px-2 py-0.5 rounded text-[11.5px] font-mono tabular-nums font-medium border',
+            criticalFiles.length > 0
+              ? 'bg-destructive/10 border-destructive/25 text-destructive'
+              : 'bg-warning/10 border-warning/25 text-warning'
+          )}
+        >
           {files.length} found
         </span>
-      </h3>
-      
+      </div>
+
       <div className="space-y-2 overflow-y-auto custom-scrollbar flex-1 min-h-0">
         {renderSeverityGroup(criticalFiles, 'critical', 'Critical')}
         {renderSeverityGroup(highFiles, 'high', 'High')}
         {renderSeverityGroup(mediumFiles, 'medium', 'Medium')}
         {renderSeverityGroup(lowFiles, 'low', 'Low')}
       </div>
-    </div>
+    </section>
   );
 }

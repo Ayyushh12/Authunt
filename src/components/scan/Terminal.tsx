@@ -1,9 +1,16 @@
-import { useRef, useEffect, useMemo, useState, useCallback } from 'react';
+import React, { useRef, useEffect, useMemo, useState, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import { TerminalLog } from '@/types/scan';
 import { cn } from '@/lib/utils';
-import { Maximize2, Minimize2, Copy, Check } from 'lucide-react';
+import {
+  WindowConsole20Regular,
+  Copy16Regular,
+  Checkmark16Regular,
+  FullScreenMaximize16Regular,
+  FullScreenMinimize16Regular,
+  ArrowDown16Regular,
+} from '@fluentui/react-icons';
 import { Button } from '@/components/ui/button';
-import { motion, AnimatePresence } from 'framer-motion';
 
 interface TerminalProps {
   logs: TerminalLog[];
@@ -12,244 +19,292 @@ interface TerminalProps {
 
 const MAX_VISIBLE_LOGS = 500;
 
-import { createPortal } from 'react-dom';
+function formatTime(date: Date): string {
+  return date.toLocaleTimeString('en-US', {
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
 
-export function Terminal({ logs, isActive }: TerminalProps) {
-// ... (I will need to replace the entire return block, so let's do it below)
-  const containerRef = useRef<HTMLDivElement>(null);
-  const shouldAutoScroll = useRef(true);
-  const [isFullscreen, setIsFullscreen] = useState(false);
-  const [copied, setCopied] = useState(false);
+function getLogColor(type: TerminalLog['type']): string {
+  switch (type) {
+    case 'success':
+      return 'text-emerald-400';
+    case 'error':
+      return 'text-red-400';
+    case 'warning':
+      return 'text-amber-300';
+    case 'baseline':
+      return 'text-sky-300';
+    case 'validation':
+      return 'text-emerald-300';
+    case 'tech':
+      return 'text-sky-400';
+    case 'sensitive':
+      return 'text-orange-300';
+    case 'scan':
+      return 'text-zinc-300';
+    case 'request':
+      return 'text-cyan-300';
+    case 'redirect':
+      return 'text-blue-300';
+    case 'analysis':
+      return 'text-zinc-300';
+    case 'result':
+      return 'text-zinc-100';
+    case 'intel':
+      return 'text-sky-300';
+    case 'js':
+      return 'text-amber-200';
+    case 'recursive':
+      return 'text-teal-300';
+    case 'waf':
+      return 'text-rose-400';
+    case 'evidence':
+      return 'text-zinc-400';
+    case 'classification':
+      return 'text-sky-200';
+    default:
+      return 'text-zinc-400';
+  }
+}
 
-  const visibleLogs = useMemo(() => {
-    return logs.slice(-MAX_VISIBLE_LOGS);
-  }, [logs]);
+function getLogPrefix(type: TerminalLog['type']): string {
+  switch (type) {
+    case 'tech':
+      return 'TECH';
+    case 'baseline':
+      return 'BASE';
+    case 'scan':
+      return 'SCAN';
+    case 'validation':
+      return 'VERIFY';
+    case 'success':
+      return 'OK';
+    case 'error':
+      return 'ERR';
+    case 'warning':
+      return 'WARN';
+    case 'sensitive':
+      return 'FILE';
+    case 'request':
+      return 'REQ';
+    case 'redirect':
+      return 'REDIR';
+    case 'analysis':
+      return 'ANLY';
+    case 'result':
+      return 'RSLT';
+    case 'intel':
+      return 'INTEL';
+    case 'js':
+      return 'JS';
+    case 'recursive':
+      return 'RECUR';
+    case 'waf':
+      return 'WAF';
+    case 'evidence':
+      return 'EVID';
+    case 'classification':
+      return 'CLASS';
+    default:
+      return 'INFO';
+  }
+}
 
-  useEffect(() => {
-    if (containerRef.current && shouldAutoScroll.current) {
-      containerRef.current.scrollTop = containerRef.current.scrollHeight;
-    }
-  }, [visibleLogs]);
-
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && isFullscreen) {
-        setIsFullscreen(false);
-      }
-    };
-
-    if (isFullscreen) {
-      document.addEventListener('keydown', handleKeyDown);
-      return () => document.removeEventListener('keydown', handleKeyDown);
-    }
-  }, [isFullscreen]);
-
-  const handleScroll = () => {
-    if (!containerRef.current) return;
-    const { scrollTop, scrollHeight, clientHeight } = containerRef.current;
-    shouldAutoScroll.current = scrollHeight - scrollTop - clientHeight < 50;
-  };
-
-  const copyLogs = useCallback(() => {
-    const logText = logs.map(log =>
-      `[${formatTime(log.timestamp)}] ${getLogPrefix(log.type)} ${log.message}`
-    ).join('\n');
-    navigator.clipboard.writeText(logText);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
-  }, [logs]);
-
-  const getLogColor = (type: TerminalLog['type']) => {
-    switch (type) {
-      case 'success': return 'text-emerald-400';
-      case 'error': return 'text-red-400';
-      case 'warning': return 'text-amber-400';
-      case 'baseline': return 'text-sky-400';
-      case 'validation': return 'text-emerald-300';
-      case 'tech': return 'text-violet-400';
-      case 'sensitive': return 'text-orange-400';
-      case 'scan': return 'text-slate-300';
-      case 'request': return 'text-cyan-400';
-      case 'redirect': return 'text-blue-400';
-      case 'analysis': return 'text-purple-400';
-      case 'result': return 'text-slate-200';
-      case 'intel': return 'text-indigo-400';
-      case 'js': return 'text-yellow-400';
-      case 'recursive': return 'text-teal-400';
-      case 'waf': return 'text-rose-400';
-      case 'evidence': return 'text-sky-300';
-      case 'classification': return 'text-violet-300';
-      default: return 'text-slate-500';
-    }
-  };
-
-  const getLogPrefix = (type: TerminalLog['type']) => {
-    switch (type) {
-      case 'tech': return '[TECH]';
-      case 'baseline': return '[BASE]';
-      case 'scan': return '[SCAN]';
-      case 'validation': return '[VERIFY]';
-      case 'success': return '[OK]';
-      case 'error': return '[ERR]';
-      case 'warning': return '[WARN]';
-      case 'sensitive': return '[FILE]';
-      case 'request': return '[REQ]';
-      case 'redirect': return '[REDIR]';
-      case 'analysis': return '[ANLY]';
-      case 'result': return '[RSLT]';
-      case 'intel': return '[INTEL]';
-      case 'js': return '[JS]';
-      case 'recursive': return '[RECUR]';
-      case 'waf': return '[WAF]';
-      case 'evidence': return '[EVID]';
-      case 'classification': return '[CLASS]';
-      default: return '[INFO]';
-    }
-  };
-
-  const getPrefixColor = (type: TerminalLog['type']) => {
-    switch (type) {
-      case 'request': return 'text-cyan-500/70';
-      case 'redirect': return 'text-blue-500/70';
-      case 'analysis': return 'text-purple-500/70';
-      case 'success': return 'text-emerald-400';
-      case 'warning': return 'text-yellow-400';
-      case 'info': return 'text-blue-400';
-      default: return 'text-slate-400';
-    }
-  };
-
-  const formatTime = (date: Date) => {
-    return date.toLocaleTimeString('en-US', {
-      hour12: false,
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit'
-    });
-  };
-
-  const isSubDetail = (msg: string) => msg.startsWith('  ') || msg.startsWith('└');
-
-  const terminalNode = (
-    <>
-      {isFullscreen && (
-        <div 
-          className="fixed inset-0 bg-background/95 backdrop-blur-sm z-[90]"
-          onClick={() => setIsFullscreen(false)}
-        />
-      )}
-      <motion.div 
-        key={isFullscreen ? "fullscreen" : "inline"}
-        initial={{ opacity: 0, scale: 0.98 }}
-        animate={{ opacity: 1, scale: 1 }}
-        exit={{ opacity: 0, scale: 0.98 }}
-        transition={{ duration: 0.2 }}
-        className={cn(
-        "bg-black border border-border/50 overflow-hidden flex flex-col transition-all duration-300 rounded-xl",
-        isFullscreen
-          ? "fixed inset-4 z-[100] shadow-2xl shadow-emerald-500/10"
-          : "flex-1 min-h-0 shadow-[inset_0_0_30px_rgba(16,185,129,0.03)]"
+const TerminalRow = React.memo(({ log }: { log: TerminalLog }) => {
+  const isSub = log.message.startsWith('  ') || log.message.startsWith('└');
+  return (
+    <div
+      className={cn(
+        'flex items-baseline gap-2.5 leading-[1.55] py-[1px]',
+        isSub && 'pl-3 opacity-85',
+        getLogColor(log.type)
       )}
     >
-      <div className="flex items-center justify-between px-3 py-2 border-b border-glass-border bg-[#101010] shrink-0 rounded-t-xl">
-        <div className="flex items-center gap-3">
-          <div className="flex items-center gap-1.5 opacity-80 hover:opacity-100 transition-opacity">
-            <div className="w-2.5 h-2.5 rounded-full bg-red-500" />
-            <div className="w-2.5 h-2.5 rounded-full bg-yellow-500" />
-            <div className="w-2.5 h-2.5 rounded-full bg-green-500" />
-          </div>
-          <div className="w-[1px] h-3 bg-border/50 mx-1" />
-          <span className="text-[10px] font-bold text-muted-foreground font-mono tracking-widest uppercase">terminal</span>
+      <span className="text-zinc-600 shrink-0 select-none text-[11.5px] font-mono tabular-nums">
+        {formatTime(log.timestamp)}
+      </span>
+      {!isSub ? (
+        <span className="shrink-0 font-mono text-[11.5px] font-semibold w-[54px] text-right text-zinc-500 select-none">
+          [{getLogPrefix(log.type)}]
+        </span>
+      ) : (
+        <span className="w-[54px] shrink-0" />
+      )}
+      <span className="break-all whitespace-pre-wrap">{log.message}</span>
+      {log.redirectChain && (
+        <span className="text-sky-400/75 ml-1.5 shrink-0">→ {log.redirectChain}</span>
+      )}
+    </div>
+  );
+});
+TerminalRow.displayName = 'TerminalRow';
+
+export function Terminal({ logs, isActive }: TerminalProps) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const shouldAutoScroll = useRef(true);
+  const rafRef = useRef<number | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [pinned, setPinned] = useState(true);
+
+  const visibleLogs = useMemo(() => logs.slice(-MAX_VISIBLE_LOGS), [logs]);
+
+  useEffect(() => {
+    if (!containerRef.current || !shouldAutoScroll.current) return;
+    if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    rafRef.current = requestAnimationFrame(() => {
+      if (containerRef.current) {
+        containerRef.current.scrollTop = containerRef.current.scrollHeight;
+      }
+    });
+    return () => {
+      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    };
+  }, [visibleLogs, isFullscreen]);
+
+  useEffect(() => {
+    if (!isFullscreen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsFullscreen(false);
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [isFullscreen]);
+
+  const handleScroll = useCallback(() => {
+    if (!containerRef.current) return;
+    const { scrollTop, scrollHeight, clientHeight } = containerRef.current;
+    const nearBottom = scrollHeight - scrollTop - clientHeight < 48;
+    shouldAutoScroll.current = nearBottom;
+    setPinned((prev) => (prev === nearBottom ? prev : nearBottom));
+  }, []);
+
+  const jumpToBottom = useCallback(() => {
+    if (!containerRef.current) return;
+    containerRef.current.scrollTop = containerRef.current.scrollHeight;
+    shouldAutoScroll.current = true;
+    setPinned(true);
+  }, []);
+
+  const copyLogs = useCallback(() => {
+    const logText = logs
+      .map((log) => `[${formatTime(log.timestamp)}] [${getLogPrefix(log.type)}] ${log.message}`)
+      .join('\n');
+    navigator.clipboard.writeText(logText);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1800);
+  }, [logs]);
+
+  const content = (
+    <div
+      className={cn(
+        'flex flex-col overflow-hidden terminal-surface',
+        isFullscreen
+          ? 'fixed inset-4 z-[100] rounded-xl border border-white/15 shadow-2xl animate-view-enter'
+          : 'flex-1 h-full min-h-0'
+      )}
+    >
+      {/* Windows Terminal-inspired Header */}
+      <div
+        className="flex items-center justify-between px-3 h-9 border-b border-white/10 shrink-0 select-none"
+        style={{ backgroundColor: 'var(--surface-terminal-bar)' }}
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <WindowConsole20Regular className="w-4 h-4 text-zinc-400 shrink-0" />
+          <span className="text-[12px] font-medium text-zinc-200">Output</span>
           {isActive && (
-            <span className="text-[10px] text-primary/80 font-mono animate-pulse">LIVE</span>
+            <span className="px-1.5 py-0.5 rounded text-[11.5px] font-mono font-medium bg-sky-500/15 text-sky-300 border border-sky-400/25">
+              Streaming
+            </span>
           )}
         </div>
-        <div className="flex items-center gap-1.5">
-          <span className="text-[10px] text-muted-foreground font-mono mr-2">
-            {logs.length} entries
+
+        <div className="flex items-center gap-1 shrink-0">
+          <span className="text-[11.5px] font-mono tabular-nums text-zinc-500 mr-1.5">
+            {logs.length} {logs.length === 1 ? 'line' : 'lines'}
           </span>
           <Button
+            type="button"
             variant="ghost"
             size="icon"
-            className="h-6 w-6 hover:bg-accent/50"
             onClick={copyLogs}
+            aria-label="Copy terminal output"
+            title="Copy output"
+            className="h-7 w-7 text-zinc-400 hover:text-zinc-100 hover:bg-white/10"
           >
             {copied ? (
-              <Check className="w-3 h-3 text-emerald-400" />
+              <Checkmark16Regular className="w-3.5 h-3.5 text-emerald-400" />
             ) : (
-              <Copy className="w-3 h-3 text-muted-foreground" />
+              <Copy16Regular className="w-3.5 h-3.5" />
             )}
           </Button>
           <Button
+            type="button"
             variant="ghost"
             size="icon"
-            className="h-6 w-6 hover:bg-accent/50"
-            onClick={() => setIsFullscreen(!isFullscreen)}
+            onClick={() => setIsFullscreen((v) => !v)}
+            aria-label={isFullscreen ? 'Exit fullscreen' : 'Fullscreen terminal'}
+            title={isFullscreen ? 'Exit fullscreen (Esc)' : 'Fullscreen'}
+            className="h-7 w-7 text-zinc-400 hover:text-zinc-100 hover:bg-white/10"
           >
             {isFullscreen ? (
-              <Minimize2 className="w-3 h-3 text-muted-foreground" />
+              <FullScreenMinimize16Regular className="w-3.5 h-3.5" />
             ) : (
-              <Maximize2 className="w-3 h-3 text-muted-foreground" />
+              <FullScreenMaximize16Regular className="w-3.5 h-3.5" />
             )}
           </Button>
         </div>
       </div>
-      <div
-        ref={containerRef}
-        onScroll={handleScroll}
-        className="flex-1 overflow-y-auto terminal custom-scrollbar p-3 font-mono text-xs bg-black text-emerald-500/90 selection:bg-emerald-500/30"
-      >
-        {visibleLogs.length === 0 ? (
-          <div className="text-muted-foreground/60 flex flex-col items-center justify-center h-full gap-2">
-            <span className="text-2xl opacity-20">▸</span>
-            <span>Ready to scan. Enter a target domain to begin.</span>
-          </div>
-        ) : (
-          visibleLogs.map((log) => {
-            const isSub = isSubDetail(log.message);
-            return (
-              <div
-                key={log.id}
-                className={cn(
-                  "terminal-line flex gap-2 leading-relaxed",
-                  isSub ? "pl-4 opacity-80" : "",
-                  getLogColor(log.type)
-                )}
-              >
-                <span className="text-slate-700 shrink-0 select-none text-[10px]">
-                  {formatTime(log.timestamp)}
-                </span>
-                {!isSub && (
-                  <span className={cn("shrink-0 font-semibold text-[10px] w-[46px] text-right", getPrefixColor(log.type))}>
-                    {getLogPrefix(log.type)}
-                  </span>
-                )}
-                {isSub && <span className="w-[46px] shrink-0" />}
-                <span className="break-all whitespace-pre-wrap">{log.message}</span>
-                {log.redirectChain && (
-                  <span className="text-blue-400/60 ml-2">→ {log.redirectChain}</span>
-                )}
-              </div>
-            );
-          })
-        )}
-        {isActive && (
-          <div className="terminal-line flex gap-2 text-primary/60 mt-1">
-            <span className="text-slate-600 shrink-0 select-none text-[10px]">
-              {formatTime(new Date())}
-            </span>
-            <span className="animate-pulse text-emerald-400">█</span>
-          </div>
+
+      {/* Log Stream */}
+      <div className="relative flex-1 min-h-0">
+        <div
+          ref={containerRef}
+          onScroll={handleScroll}
+          className="h-full overflow-y-auto custom-scrollbar p-3 font-mono text-[12px] selection:bg-sky-500/30"
+        >
+          {visibleLogs.length === 0 ? (
+            <div className="h-full flex flex-col items-center justify-center text-center px-6 gap-2 text-zinc-500">
+              <WindowConsole20Regular className="w-6 h-6 opacity-50" />
+              <p className="text-[12px] font-sans text-zinc-400">
+                Enter a target domain and start a scan to stream telemetry.
+              </p>
+            </div>
+          ) : (
+            visibleLogs.map((log) => <TerminalRow key={log.id} log={log} />)
+          )}
+        </div>
+
+        {!pinned && visibleLogs.length > 0 && (
+          <button
+            type="button"
+            onClick={jumpToBottom}
+            className="win-press absolute bottom-3 right-3 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11.5px] font-medium bg-zinc-800/95 text-zinc-100 border border-white/15 shadow-lg hover:bg-zinc-700"
+          >
+            <ArrowDown16Regular className="w-3.5 h-3.5" />
+            Latest
+          </button>
         )}
       </div>
-      {isFullscreen && (
-        <div className="absolute bottom-4 right-4 text-[10px] text-muted-foreground/50 bg-card/80 px-2 py-1 rounded border border-border/30">
-          ESC to exit
-        </div>
-      )}
-    </motion.div>
-    </>
+    </div>
   );
 
-  return terminalNode;
+  if (isFullscreen) {
+    return createPortal(
+      <>
+        <div
+          className="fixed inset-0 bg-black/65 z-[95]"
+          onClick={() => setIsFullscreen(false)}
+        />
+        {content}
+      </>,
+      document.body
+    );
+  }
+
+  return content;
 }

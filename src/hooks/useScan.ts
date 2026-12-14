@@ -182,9 +182,9 @@ export function useScan() {
       .toLowerCase();
 
     const modeLabels = {
-      admin: '🛡 Admin Panels Only',
-      files: '📁 Sensitive Files Only',
-      both: '🔀 Full Reconnaissance'
+      admin: 'Admin panels only',
+      files: 'Sensitive files only',
+      both: 'Full reconnaissance'
     };
 
     const startTime = new Date();
@@ -750,10 +750,8 @@ export function useScan() {
                           sensitiveFiles: [...prev.sensitiveFiles, data],
                         }));
 
-                        const severityIcon = data.severity === 'critical' ? '🔴' :
-                          data.severity === 'high' ? '🟠' :
-                            data.severity === 'medium' ? '🟡' : '🟢';
-                        addLog(`${severityIcon} ${data.path} [${data.severity?.toUpperCase()}] (${data.contentLength} bytes)`,
+                        const severityLabel = (data.severity || 'info').toUpperCase();
+                        addLog(`[${severityLabel}] ${data.path} (${data.contentLength} bytes)`,
                           data.severity === 'critical' || data.severity === 'high' ? 'error' : 'warning');
                         if (data.validationReason) {
                           addLog(`  └─ ${data.validationReason}`, 'evidence');
@@ -848,7 +846,7 @@ export function useScan() {
             const highCount = sensitiveFiles.filter(f => f.severity === 'high').length;
             const medCount = sensitiveFiles.filter(f => f.severity === 'medium').length;
             const lowCount = sensitiveFiles.filter(f => f.severity === 'low').length;
-            addLog(`[RESULT] Found ${sensitiveFiles.length} exposed files — 🔴${critCount} Critical | 🟠${highCount} High | 🟡${medCount} Medium | 🟢${lowCount} Low`, 'warning');
+            addLog(`[RESULT] Found ${sensitiveFiles.length} exposed files — ${critCount} Critical · ${highCount} High · ${medCount} Medium · ${lowCount} Low`, 'warning');
           } else {
             addLog('[RESULT] No exposed sensitive files detected', 'success');
           }

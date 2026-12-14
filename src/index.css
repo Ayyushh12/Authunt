@@ -3,124 +3,682 @@
 @tailwind utilities;
 
 @layer base {
-  :root {
-    /* Deep OLED Black Background */
-    --background: 240 10% 2%;
-    --foreground: 0 0% 98%;
-    
-    /* Slightly elevated surfaces */
-    --card: 240 5% 5%;
-    --card-foreground: 0 0% 98%;
-    --popover: 240 5% 5%;
-    --popover-foreground: 0 0% 98%;
-    
-    /* Premium electric blue accent (Apple/Samsung style) */
-    --primary: 212 100% 50%;
+  /* ═══════════════════════════════════════════════════════════════
+     PALETTE 1 (DEFAULT): TRUE WINDOWS 11 FLUENT 2 (LIGHT & DARK)
+     Mica + 30px Acrylic with SVG Noise + WinUI 3 System Tokens
+     ═══════════════════════════════════════════════════════════════ */
+  :root,
+  [data-palette='windows'] {
+    --background: 0 0% 95%;
+    --foreground: 0 0% 11%;
+
+    --card: 0 0% 100%;
+    --card-foreground: 0 0% 11%;
+    --popover: 0 0% 99%;
+    --popover-foreground: 0 0% 11%;
+
+    --primary: 15 78% 46%; /* #D14719 PortSwigger Burp burnt orange (WCAG AA on Light) */
     --primary-foreground: 0 0% 100%;
-    
-    /* Subtle secondary surfaces */
-    --secondary: 240 5% 10%;
-    --secondary-foreground: 0 0% 98%;
-    --muted: 240 5% 15%;
-    --muted-foreground: 240 5% 65%;
-    --accent: 240 5% 12%;
-    --accent-foreground: 0 0% 98%;
-    
-    /* Semantic colors */
-    --destructive: 0 84% 60%;
+
+    --secondary: 0 0% 91%;
+    --secondary-foreground: 0 0% 12%;
+    --muted: 0 0% 92%;
+    --muted-foreground: 0 0% 37%;
+    --accent: 0 0% 90%;
+    --accent-foreground: 0 0% 11%;
+
+    --destructive: 4 75% 44%;
     --destructive-foreground: 0 0% 100%;
-    --success: 142 71% 45%;
+    --success: 142 64% 28%;
     --success-foreground: 0 0% 100%;
-    --warning: 40 90% 50%;
-    --warning-foreground: 0 0% 0%;
-    --critical: 0 84% 60%;
+    --warning: 38 92% 33%; /* Distinct amber from primary coral-orange */
+    --warning-foreground: 0 0% 100%;
+    --critical: 4 75% 44%;
     --critical-foreground: 0 0% 100%;
-    
-    /* Very subtle borders */
-    --border: 240 5% 14%;
-    --input: 240 5% 16%;
-    --ring: 212 100% 50%;
-    --radius: 0.75rem;
-    
-    /* Terminal styling */
-    --terminal-bg: 240 10% 1%;
-    --terminal-text: 142 71% 45%;
-    --terminal-cursor: 212 100% 50%;
-    
-    /* Glassmorphism variables */
-    --glass-bg: 240 5% 6%;
-    --glass-border: 240 5% 16%;
-    
-    /* Sidebar styling */
-    --sidebar-background: 240 10% 2%;
-    --sidebar-foreground: 0 0% 98%;
-    --sidebar-primary: 212 100% 50%;
+
+    --border: 0 0% 87%;
+    --input: 0 0% 84%;
+    --ring: 15 90% 48%;
+    --radius: 0.5rem; /* 8px ControlCornerRadius */
+    --radius-card: 10px;
+    --radius-shell: 12px;
+
+    /* Tonal substrate for genuine behind-chrome Acrylic & Vibrancy refraction */
+    --surface-mica: #F3F3F3;
+    --surface-mica-tint:
+      radial-gradient(62% 58% at 6% 4%, rgba(255, 102, 51, 0.085) 0%, transparent 62%),
+      radial-gradient(48% 54% at 22% 88%, rgba(217, 119, 6, 0.045) 0%, transparent 60%),
+      radial-gradient(50% 60% at 96% 12%, rgba(113, 113, 122, 0.08) 0%, transparent 60%);
+    --surface-chrome: rgba(247, 247, 249, 0.72);
+    --surface-chrome-solid: #EEEEEE;
+    --surface-layer: rgba(250, 250, 251, 0.88);
+    --surface-card: #FFFFFF;
+    --surface-card-hover: #F7F7F8;
+    --surface-control: #F6F6F7;
+    --surface-control-hover: #EEEEF0;
+    --surface-subtle-hover: rgba(0, 0, 0, 0.045);
+    --surface-subtle-active: rgba(224, 79, 31, 0.09);
+
+    --border-card: rgba(0, 0, 0, 0.075);
+    --border-card-strong: rgba(0, 0, 0, 0.13);
+    --border-control: rgba(0, 0, 0, 0.09);
+    --border-control-bottom: rgba(0, 0, 0, 0.24);
+    --border-divider: rgba(0, 0, 0, 0.065);
+    --border-specular: rgba(255, 255, 255, 0.78);
+
+    --accent-indicator: #E04F1F;
+    --accent-text: #C24115;
+    --accent-tint: rgba(224, 79, 31, 0.085);
+    --accent-tint-border: rgba(224, 79, 31, 0.24);
+    --toggle-active: hsl(var(--primary));
+    --toggle-thumb: hsl(var(--primary-foreground));
+
+    --surface-terminal: #18181B;
+    --surface-terminal-bar: #202024;
+    --terminal-fg: #E4E4E7;
+
+    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.045), 0 0 0 1px rgba(0, 0, 0, 0.01);
+    --shadow-flyout: 0 10px 28px rgba(0, 0, 0, 0.14), 0 2px 6px rgba(0, 0, 0, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.8);
+
+    --blur-chrome: blur(30px) saturate(135%);
+    --blur-flyout: blur(32px) saturate(140%);
+    --noise-opacity: 0.028;
+
+    --sidebar-background: 0 0% 95%;
+    --sidebar-foreground: 0 0% 11%;
+    --sidebar-primary: 15 78% 46%;
     --sidebar-primary-foreground: 0 0% 100%;
-    --sidebar-accent: 240 5% 10%;
-    --sidebar-accent-foreground: 0 0% 98%;
-    --sidebar-border: 240 5% 12%;
-    --sidebar-ring: 212 100% 50%;
+    --sidebar-accent: 0 0% 90%;
+    --sidebar-accent-foreground: 0 0% 11%;
+    --sidebar-border: 0 0% 87%;
+    --sidebar-ring: 15 90% 48%;
+  }
+
+  .dark,
+  .dark[data-palette='windows'] {
+    --background: 0 0% 12.5%;
+    --foreground: 0 0% 96%;
+
+    --card: 0 0% 17.5%;
+    --card-foreground: 0 0% 96%;
+    --popover: 0 0% 17%;
+    --popover-foreground: 0 0% 96%;
+
+    --primary: 15 100% 60%; /* #FF6633 official PortSwigger Burp Suite orange */
+    --primary-foreground: 0 0% 7%; /* WinUI 3 dark-mode high-contrast ink on accent */
+
+    --secondary: 0 0% 21%;
+    --secondary-foreground: 0 0% 96%;
+    --muted: 0 0% 21%;
+    --muted-foreground: 0 0% 68%;
+    --accent: 0 0% 23%;
+    --accent-foreground: 0 0% 96%;
+
+    --destructive: 3 85% 63%;
+    --destructive-foreground: 0 0% 100%;
+    --success: 142 60% 49%;
+    --success-foreground: 0 0% 8%;
+    --warning: 42 94% 56%; /* Distinct gold-amber vs Burp coral-orange */
+    --warning-foreground: 0 0% 10%;
+    --critical: 3 85% 63%;
+    --critical-foreground: 0 0% 100%;
+
+    --border: 0 0% 23%;
+    --input: 0 0% 25%;
+    --ring: 15 100% 60%;
+    --radius: 0.5rem;
+    --radius-card: 10px;
+    --radius-shell: 12px;
+
+    --surface-mica: #202020;
+    --surface-mica-tint:
+      radial-gradient(62% 58% at 6% 4%, rgba(255, 102, 51, 0.125) 0%, transparent 62%),
+      radial-gradient(48% 54% at 22% 88%, rgba(234, 88, 12, 0.055) 0%, transparent 60%),
+      radial-gradient(50% 60% at 96% 12%, rgba(113, 113, 122, 0.10) 0%, transparent 60%);
+    --surface-chrome: rgba(36, 36, 38, 0.68);
+    --surface-chrome-solid: #1E1E20;
+    --surface-layer: rgba(39, 39, 41, 0.88);
+    --surface-card: #2C2C2E;
+    --surface-card-hover: #333336;
+    --surface-control: #353538;
+    --surface-control-hover: #3D3D41;
+    --surface-subtle-hover: rgba(255, 255, 255, 0.06);
+    --surface-subtle-active: rgba(255, 102, 51, 0.12);
+
+    --border-card: rgba(255, 255, 255, 0.08);
+    --border-card-strong: rgba(255, 255, 255, 0.14);
+    --border-control: rgba(255, 255, 255, 0.095);
+    --border-control-bottom: rgba(255, 255, 255, 0.18);
+    --border-divider: rgba(255, 255, 255, 0.075);
+    --border-specular: rgba(255, 255, 255, 0.12);
+
+    --accent-indicator: #FF6633;
+    --accent-text: #FF7A4D;
+    --accent-tint: rgba(255, 102, 51, 0.12);
+    --accent-tint-border: rgba(255, 102, 51, 0.28);
+    --toggle-active: hsl(var(--primary));
+    --toggle-thumb: hsl(var(--primary-foreground));
+
+    --surface-terminal: #141416;
+    --surface-terminal-bar: #1B1B1E;
+    --terminal-fg: #E4E4E7;
+
+    --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+    --shadow-flyout: 0 14px 36px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+
+    --blur-chrome: blur(30px) saturate(135%);
+    --blur-flyout: blur(32px) saturate(140%);
+    --noise-opacity: 0.032;
+
+    --sidebar-background: 0 0% 12.5%;
+    --sidebar-foreground: 0 0% 96%;
+    --sidebar-primary: 15 100% 60%;
+    --sidebar-primary-foreground: 0 0% 7%;
+    --sidebar-accent: 0 0% 23%;
+    --sidebar-accent-foreground: 0 0% 96%;
+    --sidebar-border: 0 0% 23%;
+    --sidebar-ring: 15 100% 60%;
+  }
+
+  /* ═══════════════════════════════════════════════════════════════
+     PALETTE 2: APPLE macOS (SEQUOIA / TAHOE LIQUID GLASS)
+     Vibrancy + Optical Specular Rim + Concentric Squircle Radii
+     ═══════════════════════════════════════════════════════════════ */
+  [data-palette='apple'] {
+    --background: 240 6% 93%;
+    --foreground: 240 4% 12%;
+
+    --card: 0 0% 100%;
+    --card-foreground: 240 4% 12%;
+    --popover: 240 10% 98%;
+    --popover-foreground: 240 4% 12%;
+
+    --primary: 211 100% 45%; /* #0070E0 Apple systemBlue accessible */
+    --primary-foreground: 0 0% 100%;
+
+    --secondary: 240 5% 91%;
+    --secondary-foreground: 240 4% 12%;
+    --muted: 240 5% 92%;
+    --muted-foreground: 240 3% 44%;
+    --accent: 240 5% 90%;
+    --accent-foreground: 240 4% 12%;
+
+    --destructive: 3 80% 48%;
+    --destructive-foreground: 0 0% 100%;
+    --success: 135 66% 32%;
+    --success-foreground: 0 0% 100%;
+    --warning: 32 95% 36%;
+    --warning-foreground: 0 0% 100%;
+    --critical: 3 80% 48%;
+    --critical-foreground: 0 0% 100%;
+
+    --border: 240 6% 86%;
+    --input: 240 6% 83%;
+    --ring: 211 100% 45%;
+    --radius: 0.625rem; /* 10px concentric macOS radius */
+    --radius-card: 12px;
+    --radius-shell: 14px;
+
+    --surface-mica: #ECECEF;
+    --surface-mica-tint:
+      radial-gradient(64% 62% at 8% 8%, rgba(10, 132, 255, 0.14) 0%, transparent 62%),
+      radial-gradient(52% 52% at 24% 92%, rgba(94, 92, 230, 0.08) 0%, transparent 58%),
+      radial-gradient(50% 56% at 94% 10%, rgba(142, 142, 147, 0.12) 0%, transparent 58%);
+    --surface-chrome: rgba(244, 244, 247, 0.58);
+    --surface-chrome-solid: #EBEBEF;
+    --surface-layer: rgba(249, 249, 251, 0.86);
+    --surface-card: #FFFFFF;
+    --surface-card-hover: #F7F7FA;
+    --surface-control: #F2F2F6;
+    --surface-control-hover: #E8E8EE;
+    --surface-subtle-hover: rgba(0, 0, 0, 0.04);
+    --surface-subtle-active: rgba(0, 122, 255, 0.11);
+
+    --border-card: rgba(0, 0, 0, 0.065);
+    --border-card-strong: rgba(0, 0, 0, 0.12);
+    --border-control: rgba(0, 0, 0, 0.08);
+    --border-control-bottom: rgba(0, 0, 0, 0.14);
+    --border-divider: rgba(0, 0, 0, 0.065);
+    --border-specular: rgba(255, 255, 255, 0.88);
+
+    --accent-indicator: #007AFF;
+    --accent-text: #006CE6;
+    --accent-tint: rgba(0, 122, 255, 0.10);
+    --accent-tint-border: rgba(0, 122, 255, 0.25);
+    --toggle-active: hsl(var(--primary));
+    --toggle-thumb: hsl(var(--primary-foreground));
+
+    --surface-terminal: #161618;
+    --surface-terminal-bar: #1F1F22;
+    --terminal-fg: #F5F5F7;
+
+    --shadow-card: 0 2px 6px rgba(0, 0, 0, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.7);
+    --shadow-flyout: 0 14px 36px rgba(0, 0, 0, 0.14), 0 0 0 0.5px rgba(0, 0, 0, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+
+    --blur-chrome: blur(32px) saturate(195%) brightness(1.04);
+    --blur-flyout: blur(36px) saturate(200%) brightness(1.06);
+    --noise-opacity: 0.016;
+  }
+
+  .dark[data-palette='apple'] {
+    --background: 240 4% 11.5%;
+    --foreground: 240 10% 96%;
+
+    --card: 240 3% 17.5%;
+    --card-foreground: 240 10% 96%;
+    --popover: 240 4% 16.5%;
+    --popover-foreground: 240 10% 96%;
+
+    --primary: 211 100% 48%; /* #0077F5 Apple systemBlue dark button */
+    --primary-foreground: 0 0% 100%;
+
+    --secondary: 240 4% 22%;
+    --secondary-foreground: 240 10% 96%;
+    --muted: 240 4% 21%;
+    --muted-foreground: 240 5% 66%;
+    --accent: 240 4% 24%;
+    --accent-foreground: 240 10% 96%;
+
+    --destructive: 3 92% 62%;
+    --destructive-foreground: 0 0% 100%;
+    --success: 138 64% 48%;
+    --success-foreground: 240 4% 10%;
+    --warning: 37 100% 53%;
+    --warning-foreground: 240 4% 10%;
+    --critical: 3 92% 62%;
+    --critical-foreground: 0 0% 100%;
+
+    --border: 240 4% 24%;
+    --input: 240 4% 26%;
+    --ring: 210 100% 56%;
+    --radius: 0.625rem;
+    --radius-card: 12px;
+    --radius-shell: 14px;
+
+    --surface-mica: #1C1C1E;
+    --surface-mica-tint:
+      radial-gradient(64% 62% at 8% 8%, rgba(10, 132, 255, 0.19) 0%, transparent 62%),
+      radial-gradient(52% 52% at 24% 92%, rgba(94, 92, 230, 0.11) 0%, transparent 58%),
+      radial-gradient(50% 56% at 94% 10%, rgba(142, 142, 147, 0.12) 0%, transparent 58%);
+    --surface-chrome: rgba(34, 34, 38, 0.56);
+    --surface-chrome-solid: #1E1E21;
+    --surface-layer: rgba(34, 34, 37, 0.84);
+    --surface-card: #2C2C2E;
+    --surface-card-hover: #333336;
+    --surface-control: #363639;
+    --surface-control-hover: #404044;
+    --surface-subtle-hover: rgba(255, 255, 255, 0.065);
+    --surface-subtle-active: rgba(10, 132, 255, 0.18);
+
+    --border-card: rgba(255, 255, 255, 0.085);
+    --border-card-strong: rgba(255, 255, 255, 0.16);
+    --border-control: rgba(255, 255, 255, 0.10);
+    --border-control-bottom: rgba(255, 255, 255, 0.14);
+    --border-divider: rgba(255, 255, 255, 0.08);
+    --border-specular: rgba(255, 255, 255, 0.22);
+
+    --accent-indicator: #0A84FF;
+    --accent-text: #409CFF;
+    --accent-tint: rgba(10, 132, 255, 0.14);
+    --accent-tint-border: rgba(10, 132, 255, 0.32);
+    --toggle-active: hsl(var(--primary));
+    --toggle-thumb: hsl(var(--primary-foreground));
+
+    --surface-terminal: #141416;
+    --surface-terminal-bar: #1C1C1F;
+    --terminal-fg: #F5F5F7;
+
+    --shadow-card: 0 2px 10px rgba(0, 0, 0, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+    --shadow-flyout: 0 18px 44px rgba(0, 0, 0, 0.52), 0 0 0 0.5px rgba(255, 255, 255, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.2);
+
+    --blur-chrome: blur(32px) saturate(190%) brightness(1.02);
+    --blur-flyout: blur(36px) saturate(200%) brightness(1.04);
+    --noise-opacity: 0.018;
+  }
+
+  /* ═══════════════════════════════════════════════════════════════
+     PALETTE 3: MONOCHROME PRO (ACHROMATIC GRAPHITE / APPLE PRO)
+     Pure Greyscale Chrome + High-Contrast Obsidian/Ivory Actions
+     ═══════════════════════════════════════════════════════════════ */
+  [data-palette='monochrome'] {
+    --background: 0 0% 95%;
+    --foreground: 0 0% 9%;
+
+    --card: 0 0% 100%;
+    --card-foreground: 0 0% 9%;
+    --popover: 0 0% 99%;
+    --popover-foreground: 0 0% 9%;
+
+    --primary: 0 0% 11%; /* #1C1C1C obsidian CTA */
+    --primary-foreground: 0 0% 98%;
+
+    --secondary: 0 0% 91%;
+    --secondary-foreground: 0 0% 11%;
+    --muted: 0 0% 92%;
+    --muted-foreground: 0 0% 38%;
+    --accent: 0 0% 90%;
+    --accent-foreground: 0 0% 9%;
+
+    --destructive: 0 65% 42%;
+    --destructive-foreground: 0 0% 100%;
+    --success: 142 52% 28%;
+    --success-foreground: 0 0% 100%;
+    --warning: 34 72% 33%;
+    --warning-foreground: 0 0% 100%;
+    --critical: 0 65% 42%;
+    --critical-foreground: 0 0% 100%;
+
+    --border: 0 0% 86%;
+    --input: 0 0% 82%;
+    --ring: 0 0% 18%;
+    --radius: 0.5rem;
+    --radius-card: 10px;
+    --radius-shell: 12px;
+
+    --surface-mica: #F2F2F3;
+    --surface-mica-tint:
+      radial-gradient(62% 58% at 8% 6%, rgba(24, 24, 27, 0.07) 0%, transparent 62%),
+      radial-gradient(50% 54% at 92% 90%, rgba(82, 82, 91, 0.06) 0%, transparent 60%);
+    --surface-chrome: rgba(245, 245, 246, 0.66);
+    --surface-chrome-solid: #ECECED;
+    --surface-layer: rgba(250, 250, 250, 0.90);
+    --surface-card: #FFFFFF;
+    --surface-card-hover: #F7F7F8;
+    --surface-control: #F1F1F2;
+    --surface-control-hover: #E7E7E9;
+    --surface-subtle-hover: rgba(0, 0, 0, 0.045);
+    --surface-subtle-active: rgba(0, 0, 0, 0.08);
+
+    --border-card: rgba(0, 0, 0, 0.08);
+    --border-card-strong: rgba(0, 0, 0, 0.15);
+    --border-control: rgba(0, 0, 0, 0.10);
+    --border-control-bottom: rgba(0, 0, 0, 0.22);
+    --border-divider: rgba(0, 0, 0, 0.075);
+    --border-specular: rgba(255, 255, 255, 0.85);
+
+    --accent-indicator: #18181B;
+    --accent-text: #18181B;
+    --accent-tint: rgba(24, 24, 27, 0.07);
+    --accent-tint-border: rgba(24, 24, 27, 0.22);
+    --toggle-active: #34C759; /* Apple HIG official Light systemGreen */
+    --toggle-thumb: #FFFFFF;
+
+    --surface-terminal: #141415;
+    --surface-terminal-bar: #1C1C1E;
+    --terminal-fg: #E4E4E7;
+
+    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.04);
+    --shadow-flyout: 0 12px 32px rgba(0, 0, 0, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.82);
+
+    --blur-chrome: blur(28px) saturate(100%);
+    --blur-flyout: blur(32px) saturate(100%);
+    --noise-opacity: 0.025;
+  }
+
+  .dark[data-palette='monochrome'] {
+    --background: 0 0% 8%;
+    --foreground: 0 0% 95%;
+
+    --card: 0 0% 13.5%;
+    --card-foreground: 0 0% 95%;
+    --popover: 0 0% 12.5%;
+    --popover-foreground: 0 0% 95%;
+
+    --primary: 0 0% 94%; /* Crisp off-white primary CTA on dark */
+    --primary-foreground: 0 0% 8%;
+
+    --secondary: 0 0% 18%;
+    --secondary-foreground: 0 0% 95%;
+    --muted: 0 0% 18%;
+    --muted-foreground: 0 0% 66%;
+    --accent: 0 0% 21%;
+    --accent-foreground: 0 0% 95%;
+
+    --destructive: 0 72% 62%;
+    --destructive-foreground: 0 0% 100%;
+    --success: 142 50% 50%;
+    --success-foreground: 0 0% 8%;
+    --warning: 38 76% 56%;
+    --warning-foreground: 0 0% 8%;
+    --critical: 0 72% 62%;
+    --critical-foreground: 0 0% 100%;
+
+    --border: 0 0% 21%;
+    --input: 0 0% 23%;
+    --ring: 0 0% 85%;
+    --radius: 0.5rem;
+    --radius-card: 10px;
+    --radius-shell: 12px;
+
+    --surface-mica: #131314;
+    --surface-mica-tint:
+      radial-gradient(62% 58% at 8% 6%, rgba(255, 255, 255, 0.065) 0%, transparent 62%),
+      radial-gradient(50% 54% at 92% 90%, rgba(161, 161, 170, 0.045) 0%, transparent 60%);
+    --surface-chrome: rgba(24, 24, 26, 0.68);
+    --surface-chrome-solid: #161618;
+    --surface-layer: rgba(26, 26, 28, 0.88);
+    --surface-card: #212124;
+    --surface-card-hover: #28282C;
+    --surface-control: #2B2B2F;
+    --surface-control-hover: #333338;
+    --surface-subtle-hover: rgba(255, 255, 255, 0.06);
+    --surface-subtle-active: rgba(255, 255, 255, 0.11);
+
+    --border-card: rgba(255, 255, 255, 0.085);
+    --border-card-strong: rgba(255, 255, 255, 0.16);
+    --border-control: rgba(255, 255, 255, 0.10);
+    --border-control-bottom: rgba(255, 255, 255, 0.18);
+    --border-divider: rgba(255, 255, 255, 0.075);
+    --border-specular: rgba(255, 255, 255, 0.16);
+
+    --accent-indicator: #F4F4F5;
+    --accent-text: #F4F4F5;
+    --accent-tint: rgba(255, 255, 255, 0.09);
+    --accent-tint-border: rgba(255, 255, 255, 0.22);
+    --toggle-active: #30D158; /* Apple HIG official Dark systemGreen */
+    --toggle-thumb: #FFFFFF;
+
+    --surface-terminal: #0E0E10;
+    --surface-terminal-bar: #161618;
+    --terminal-fg: #E4E4E7;
+
+    --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.055);
+    --shadow-flyout: 0 16px 40px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.1), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+
+    --blur-chrome: blur(28px) saturate(100%);
+    --blur-flyout: blur(32px) saturate(100%);
+    --noise-opacity: 0.028;
   }
 
   * {
     @apply border-border;
   }
 
-  .pb-safe {
-    padding-bottom: env(safe-area-inset-bottom);
+  html,
+  body,
+  #root {
+    height: 100%;
   }
 
   body {
-    @apply bg-background text-foreground antialiased;
-    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+    background-color: var(--surface-mica);
+    color: hsl(var(--foreground));
+    font-family: 'Segoe UI Variable Text', 'Segoe UI Variable', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif;
+    font-size: 0.875rem; /* 14px base */
+    line-height: 1.45;
+    font-feature-settings: "kern" 1, "liga" 1, "calt" 1;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: 'Segoe UI Variable Display', 'Segoe UI Variable', -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', system-ui, sans-serif;
   }
 
   ::selection {
-    background: hsl(217 91% 60% / 0.3);
-    color: hsl(210 40% 98%);
+    background: var(--accent-tint);
+    color: hsl(var(--foreground));
   }
 }
 
-/* ═══════════════════════════════════════════
-   GLASS CARD SYSTEM
-   ═══════════════════════════════════════════ */
-.glass-card {
-  @apply bg-glass-bg/60 border border-glass-border rounded-2xl;
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.4), inset 0 1px 1px 0 rgba(255, 255, 255, 0.05);
-  transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
-  will-change: transform, box-shadow;
+/* ═══════════════════════════════════════════════════════════════
+   TRUE NATIVE WINDOWS ACRYLIC & macOS LIQUID GLASS MATERIALS
+   ═══════════════════════════════════════════════════════════════ */
+.mica-shell {
+  background-color: var(--surface-mica);
+  background-image: var(--surface-mica-tint);
 }
 
-.glass-card:hover {
-  box-shadow: 0 12px 40px 0 rgba(0, 0, 0, 0.5), inset 0 1px 1px 0 rgba(255, 255, 255, 0.08);
+.chrome-acrylic {
+  position: relative;
+  background-color: var(--surface-chrome-solid);
 }
 
-/* Apple-like Tactile Feedback */
-button, 
-.interactive-element,
-a,
-[role="button"] {
-  transition: transform 0.1s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.2s ease, background-color 0.2s ease, box-shadow 0.2s ease;
-  will-change: transform;
+@supports (backdrop-filter: blur(20px)) or (-webkit-backdrop-filter: blur(20px)) {
+  .chrome-acrylic {
+    background-color: var(--surface-chrome);
+    -webkit-backdrop-filter: var(--blur-chrome);
+    backdrop-filter: var(--blur-chrome);
+    box-shadow: inset 0 1px 0 0 var(--border-specular);
+  }
+
+  /* Subtle Windows 11 Acrylic micro-noise overlay to prevent banding */
+  .chrome-acrylic::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    opacity: var(--noise-opacity);
+    background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 160 160' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+    z-index: 0;
+  }
+
+  .chrome-acrylic > * {
+    position: relative;
+    z-index: 1;
+  }
 }
 
-button:active:not(:disabled),
-.interactive-element:active,
-a:active,
-[role="button"]:active {
-  transform: scale(0.96);
+[data-transparency='reduced'] .chrome-acrylic,
+[data-transparency='reduced'] .win-flyout {
+  background-color: var(--surface-chrome-solid) !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
 }
 
-/* ═══════════════════════════════════════════
-   SCROLLBAR — Thin, minimal, professional
-   ═══════════════════════════════════════════ */
+[data-transparency='reduced'] .chrome-acrylic::before {
+  display: none;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .chrome-acrylic,
+  .win-flyout {
+    background-color: var(--surface-chrome-solid);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  .chrome-acrylic::before {
+    display: none;
+  }
+}
+
+.content-layer {
+  background-color: var(--surface-layer);
+  border: 1px solid var(--border-divider);
+}
+
+.win-card {
+  background-color: var(--surface-card);
+  border: 1px solid var(--border-card);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-card);
+}
+
+.win-card-interactive {
+  background-color: var(--surface-card);
+  border: 1px solid var(--border-card);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-card);
+  transition: background-color 130ms cubic-bezier(0.1, 0.9, 0.2, 1),
+    border-color 130ms cubic-bezier(0.1, 0.9, 0.2, 1);
+}
+
+.win-card-interactive:hover {
+  background-color: var(--surface-card-hover);
+  border-color: var(--border-card-strong);
+}
+
+.win-subsurface {
+  background-color: var(--surface-control);
+  border: 1px solid var(--border-card);
+  border-radius: var(--radius);
+}
+
+.win-control {
+  background-color: var(--surface-control);
+  border: 1px solid var(--border-control);
+  border-bottom-color: var(--border-control-bottom);
+  transition: background-color 120ms cubic-bezier(0.1, 0.9, 0.2, 1),
+    border-color 120ms cubic-bezier(0.1, 0.9, 0.2, 1);
+}
+
+.win-control:hover:not(:disabled) {
+  background-color: var(--surface-control-hover);
+}
+
+.win-flyout {
+  background-color: var(--surface-chrome-solid);
+  border: 1px solid var(--border-card-strong);
+  box-shadow: var(--shadow-flyout);
+}
+
+@supports (backdrop-filter: blur(20px)) or (-webkit-backdrop-filter: blur(20px)) {
+  .win-flyout {
+    background-color: var(--surface-chrome);
+    -webkit-backdrop-filter: var(--blur-flyout);
+    backdrop-filter: var(--blur-flyout);
+  }
+}
+
+/* Tactile Press Feedback — GPU transform only */
+.win-press {
+  transition: background-color 120ms cubic-bezier(0.1, 0.9, 0.2, 1),
+    border-color 120ms cubic-bezier(0.1, 0.9, 0.2, 1),
+    color 120ms cubic-bezier(0.1, 0.9, 0.2, 1),
+    transform 100ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.win-press:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+/* Performance containment for scrollable lists */
+.virtual-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 60px;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   SCROLLBAR — Native macOS / Windows 11 slender overlay thumb
+   ═══════════════════════════════════════════════════════════════ */
+.custom-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(128, 128, 140, 0.35) transparent;
+}
+
 .custom-scrollbar::-webkit-scrollbar {
-  width: 4px;
-  height: 4px;
+  width: 6px;
+  height: 6px;
 }
 
 .custom-scrollbar::-webkit-scrollbar-track {
@@ -128,141 +686,27 @@ a:active,
 }
 
 .custom-scrollbar::-webkit-scrollbar-thumb {
-  background: hsl(215 16% 22% / 0.5);
-  border-radius: 4px;
+  background: rgba(128, 128, 140, 0.32);
+  border-radius: 9999px;
 }
 
 .custom-scrollbar::-webkit-scrollbar-thumb:hover {
-  background: hsl(215 16% 30%);
+  background: rgba(128, 128, 140, 0.55);
 }
 
-/* Firefox */
-.custom-scrollbar {
-  scrollbar-width: thin;
-  scrollbar-color: hsl(215 16% 22% / 0.5) transparent;
-}
-
-/* ═══════════════════════════════════════════
-   TERMINAL
-   ═══════════════════════════════════════════ */
-.terminal-container {
-  @apply rounded-xl border border-border/25 overflow-hidden;
-  background: hsl(222 47% 3.5%);
+/* ═══════════════════════════════════════════════════════════════
+   TERMINAL & OVERFLOW GUARD UTILITIES
+   ═══════════════════════════════════════════════════════════════ */
+.terminal-surface {
+  background-color: var(--surface-terminal);
+  color: var(--terminal-fg);
   font-feature-settings: "liga" 0, "calt" 0;
 }
 
-.terminal-container pre {
+.terminal-surface pre {
   tab-size: 4;
 }
 
-/* ═══════════════════════════════════════════
-   ANIMATIONS
-   ═══════════════════════════════════════════ */
-@keyframes scan-pulse {
-
-  0%,
-  100% {
-    opacity: 1;
-  }
-
-  50% {
-    opacity: 0.35;
-  }
-}
-
-@keyframes fade-in-custom {
-  from {
-    opacity: 0;
-    transform: translateY(6px) scale(0.995);
-  }
-
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-
-@keyframes shimmer {
-  0% {
-    background-position: -200% 0;
-  }
-
-  100% {
-    background-position: 200% 0;
-  }
-}
-
-@keyframes glow-pulse {
-
-  0%,
-  100% {
-    box-shadow: 0 0 4px hsl(217 91% 60% / 0.15);
-  }
-
-  50% {
-    box-shadow: 0 0 12px hsl(217 91% 60% / 0.3);
-  }
-}
-
-.animate-scan-pulse {
-  animation: scan-pulse 1.8s ease-in-out infinite;
-  will-change: opacity;
-}
-
-.fade-in {
-  animation: fade-in-custom 0.3s cubic-bezier(0.16, 1, 0.3, 1) forwards;
-  will-change: transform, opacity;
-}
-
-.shimmer {
-  background: linear-gradient(90deg,
-      transparent 0%,
-      hsl(215 16% 22% / 0.3) 50%,
-      transparent 100%);
-  background-size: 200% 100%;
-  animation: shimmer 2s infinite;
-}
-
-/* ═══════════════════════════════════════════
-   SEVERITY SYSTEM
-   ═══════════════════════════════════════════ */
-.severity-glow-critical {
-  box-shadow: 0 0 0 1px hsl(0 72% 51% / 0.2), 0 0 10px hsl(0 72% 51% / 0.1);
-}
-
-.severity-glow-high {
-  box-shadow: 0 0 0 1px hsl(25 95% 53% / 0.2), 0 0 8px hsl(25 95% 53% / 0.08);
-}
-
-.severity-glow-success {
-  box-shadow: 0 0 0 1px hsl(142 71% 45% / 0.2), 0 0 8px hsl(142 71% 45% / 0.08);
-}
-
-/* ═══════════════════════════════════════════
-   CONFIDENCE BARS (CSS Variable driven)
-   ═══════════════════════════════════════════ */
-.confidence-bar {
-  transition: width 0.6s cubic-bezier(0.4, 0, 0.2, 1);
-}
-
-/* ═══════════════════════════════════════════
-   BUTTON / INPUT REFINEMENTS
-   ═══════════════════════════════════════════ */
-input:focus,
-textarea:focus,
-select:focus {
-  outline: none;
-  box-shadow: 0 0 0 2px hsl(217 91% 60% / 0.2);
-}
-
-button:focus-visible {
-  outline: 2px solid hsl(217 91% 60% / 0.5);
-  outline-offset: 2px;
-}
-
-/* ═══════════════════════════════════════════
-   LAYOUT UTILITIES — Prevent overflow/cutoff
-   ═══════════════════════════════════════════ */
 .truncate-safe {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -270,15 +714,26 @@ button:focus-visible {
   max-width: 100%;
 }
 
-/* Ensure grid children don't overflow */
-.grid>* {
+.wrap-safe {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.grid > * {
   min-width: 0;
   min-height: 0;
 }
 
-/* ═══════════════════════════════════════════
-   TOOLTIP Z-INDEX
-   ═══════════════════════════════════════════ */
 [data-radix-popper-content-wrapper] {
   z-index: 9999 !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

@@ -1,5 +1,19 @@
-import { useState } from 'react';
-import { Search, Square, RotateCcw, Clock, Target, CheckCircle2, Filter, ShieldAlert, FileWarning, Layers } from 'lucide-react';
+import { useState, useEffect } from 'react';
+import {
+  Search16Regular,
+  Stop16Filled,
+  ArrowCounterclockwise16Regular,
+  Clock16Regular,
+  Target16Regular,
+  CheckmarkCircle16Regular,
+  Filter16Regular,
+  ShieldKeyhole16Regular,
+  ShieldKeyhole16Filled,
+  DocumentSearch16Regular,
+  DocumentSearch16Filled,
+  LayerDiagonal16Regular,
+  LayerDiagonal16Filled,
+} from '@fluentui/react-icons';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { ScanState } from '@/types/scan';
@@ -16,30 +30,63 @@ interface ScanInputProps {
   state: ScanState;
 }
 
-const modeConfig: Record<ScanMode, { icon: React.ReactNode; label: string; description: string; color: string }> = {
+const modeConfig: Record<
+  ScanMode,
+  {
+    renderIcon: (active: boolean) => React.ReactNode;
+    label: string;
+    description: string;
+  }
+> = {
   admin: {
-    icon: <ShieldAlert className="w-3.5 h-3.5" />,
+    renderIcon: (active) =>
+      active ? (
+        <ShieldKeyhole16Filled className="w-4 h-4" />
+      ) : (
+        <ShieldKeyhole16Regular className="w-4 h-4" />
+      ),
     label: 'Admin',
-    description: 'Discover admin panels, login pages, auth endpoints',
-    color: 'border-primary/30 bg-primary/5',
+    description: 'Discover admin panels, login pages, and auth endpoints',
   },
   files: {
-    icon: <FileWarning className="w-3.5 h-3.5" />,
+    renderIcon: (active) =>
+      active ? (
+        <DocumentSearch16Filled className="w-4 h-4" />
+      ) : (
+        <DocumentSearch16Regular className="w-4 h-4" />
+      ),
     label: 'Files',
-    description: 'Find exposed configs, backups, credentials, logs',
-    color: 'border-orange-500/30 bg-orange-500/5',
+    description: 'Find exposed configs, backups, credentials, and logs',
   },
   both: {
-    icon: <Layers className="w-3.5 h-3.5" />,
+    renderIcon: (active) =>
+      active ? (
+        <LayerDiagonal16Filled className="w-4 h-4" />
+      ) : (
+        <LayerDiagonal16Regular className="w-4 h-4" />
+      ),
     label: 'Both',
-    description: 'Full reconnaissance — admin + files',
-    color: 'border-violet-500/30 bg-violet-500/5',
+    description: 'Full reconnaissance across admin panels and exposed files',
   },
 };
 
-export function ScanInput({ onStartScan, onStopScan, onReset, isScanning, status, state }: ScanInputProps) {
+export function ScanInput({
+  onStartScan,
+  onStopScan,
+  onReset,
+  isScanning,
+  status,
+  state,
+}: ScanInputProps) {
   const [domain, setDomain] = useState('');
   const [scanMode, setScanMode] = useState<ScanMode>('both');
+  const [nowTick, setNowTick] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!isScanning || !state.startTime) return;
+    const id = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [isScanning, state.startTime]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -52,119 +99,144 @@ export function ScanInput({ onStartScan, onStopScan, onReset, isScanning, status
 
   const getElapsedTime = () => {
     if (!state.startTime) return '00:00';
-    const end = state.endTime || new Date();
-    const diff = Math.floor((end.getTime() - state.startTime.getTime()) / 1000);
+    const endMs = state.endTime ? state.endTime.getTime() : nowTick;
+    const diff = Math.max(0, Math.floor((endMs - state.startTime.getTime()) / 1000));
     const mins = Math.floor(diff / 60);
     const secs = diff % 60;
     return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
   };
 
   return (
-    <div className="glass-card p-4 space-y-4">
-      <form onSubmit={handleSubmit} className="space-y-3">
+    <section className="win-card p-4 space-y-4 shrink-0">
+      <form onSubmit={handleSubmit} className="space-y-3.5">
         <div>
-          <label className="block text-[11px] font-medium text-muted-foreground mb-2 uppercase tracking-wider">
-            Target Domain
+          <label
+            htmlFor="scanner-target-domain"
+            className="block text-[12px] font-medium text-muted-foreground mb-1.5"
+          >
+            Target domain
           </label>
           <Input
+            id="scanner-target-domain"
             type="text"
             value={domain}
             onChange={(e) => setDomain(e.target.value)}
             placeholder="example.com"
             disabled={isScanning}
-            className="bg-background/50 border-border/50 focus:border-primary focus:ring-2 focus:ring-primary/20 h-11 md:h-10 font-mono text-sm rounded-lg transition-all"
+            className="min-h-[36px] font-mono text-[13px] bg-[var(--surface-control)] border-[var(--border-control)] focus-visible:border-[var(--accent-indicator)] rounded-md"
           />
         </div>
 
-        {/* Scan Mode Toggle */}
+        {/* Native Segmented Mode Selector */}
         <div>
-          <label className="block text-[11px] font-medium text-muted-foreground mb-2 uppercase tracking-wider">
-            Scan Mode
-          </label>
-          <div className="flex gap-1 p-1 bg-muted/20 rounded-xl">
+          <span className="block text-[12px] font-medium text-muted-foreground mb-1.5">
+            Scan mode
+          </span>
+          <div className="grid grid-cols-3 gap-1 p-1 win-subsurface">
             {(Object.keys(modeConfig) as ScanMode[]).map((mode) => {
               const config = modeConfig[mode];
+              const active = scanMode === mode;
               return (
                 <button
                   key={mode}
                   type="button"
                   onClick={() => setScanMode(mode)}
                   disabled={isScanning}
+                  aria-pressed={active}
                   className={cn(
-                    "flex-1 flex items-center justify-center gap-2 h-10 md:h-9 text-xs font-medium rounded-lg transition-all duration-300",
-                    scanMode === mode
-                      ? "bg-primary text-primary-foreground shadow-[0_2px_10px_rgba(var(--primary),0.2)]"
-                      : "text-muted-foreground hover:text-foreground hover:bg-accent/50"
+                    'win-press flex items-center justify-center gap-1.5 min-h-[32px] px-2 text-[12px] font-medium rounded-md transition-colors disabled:opacity-50',
+                    active
+                      ? 'bg-[var(--surface-card)] text-foreground shadow-sm border border-[var(--border-card)]'
+                      : 'text-muted-foreground hover:text-foreground border border-transparent'
                   )}
                 >
-                  {config.icon}
-                  {config.label}
+                  <span className={active ? 'text-[var(--accent-text)]' : ''}>
+                    {config.renderIcon(active)}
+                  </span>
+                  <span className="truncate">{config.label}</span>
                 </button>
               );
             })}
           </div>
-          {/* Mode description */}
-          <p className="text-[9px] text-muted-foreground/60 mt-1.5 pl-0.5">
+          <p className="text-[11.5px] text-muted-foreground mt-1.5 leading-snug">
             {modeConfig[scanMode].description}
           </p>
         </div>
 
-        {/* Action Buttons */}
-        <div className="flex gap-2 pt-2">
+        {/* Primary Action */}
+        <div className="pt-0.5">
           {showReset ? (
             <Button
               type="button"
               onClick={onReset}
               variant="outline"
-              className="flex-1 h-11 md:h-10 text-xs font-medium bg-background/50 backdrop-blur-sm"
+              className="win-press w-full min-h-[36px] text-[13px] font-medium win-control rounded-md"
             >
-              <RotateCcw className="w-3.5 h-3.5 mr-1.5" />
-              New Scan
+              <ArrowCounterclockwise16Regular className="w-4 h-4 mr-1.5" />
+              New scan
             </Button>
           ) : isScanning ? (
             <Button
               type="button"
               onClick={onStopScan}
               variant="destructive"
-              className="flex-1 h-11 md:h-10 text-xs font-medium shadow-[0_2px_15px_rgba(220,38,38,0.2)]"
+              className="win-press w-full min-h-[36px] text-[13px] font-medium rounded-md"
             >
-              <Square className="w-3.5 h-3.5 mr-1.5" />
-              Stop
+              <Stop16Filled className="w-4 h-4 mr-1.5" />
+              Stop scan
             </Button>
           ) : (
             <Button
               type="submit"
               disabled={!domain.trim()}
-              className="flex-1 h-11 md:h-10 text-xs font-medium bg-primary hover:bg-primary/90 shadow-[0_2px_15px_rgba(var(--primary),0.3)] transition-all"
+              className="win-press w-full min-h-[36px] text-[13px] font-medium rounded-md"
             >
-              <Search className="w-3.5 h-3.5 mr-1.5" />
-              Start Scan
+              <Search16Regular className="w-4 h-4 mr-1.5" />
+              Start scan
             </Button>
           )}
         </div>
       </form>
 
-      {/* Inline Stats */}
-      <div className="grid grid-cols-2 gap-2 pt-4 mt-2 border-t border-border/30">
-        <div className="flex items-center gap-2.5 p-2.5 rounded-xl bg-background/40 border border-border/40">
-          <Clock className="w-4 h-4 text-muted-foreground/60" />
-          <span className="text-xs font-mono text-foreground tracking-wider">{getElapsedTime()}</span>
+      {/* Telemetry Summary Grid */}
+      <div className="grid grid-cols-2 gap-2 pt-3 border-t border-[var(--border-divider)]">
+        <div className="flex items-center gap-2.5 px-2.5 py-2 win-subsurface">
+          <Clock16Regular className="w-4 h-4 text-muted-foreground shrink-0" />
+          <div className="min-w-0">
+            <div className="text-[12.5px] font-mono tabular-nums font-medium text-foreground">
+              {getElapsedTime()}
+            </div>
+            <div className="text-[11.5px] text-muted-foreground">Elapsed</div>
+          </div>
         </div>
-        <div className="flex items-center gap-2.5 p-2.5 rounded-xl bg-background/40 border border-border/40">
-          <Target className="w-4 h-4 text-muted-foreground/60" />
-          <span className="text-xs font-mono text-foreground tracking-wider">
-            {state.scannedPaths}/{state.totalPaths || '—'}
-          </span>
+        <div className="flex items-center gap-2.5 px-2.5 py-2 win-subsurface">
+          <Target16Regular className="w-4 h-4 text-muted-foreground shrink-0" />
+          <div className="min-w-0">
+            <div className="text-[12.5px] font-mono tabular-nums font-medium text-foreground truncate">
+              {state.scannedPaths}/{state.totalPaths || '—'}
+            </div>
+            <div className="text-[11.5px] text-muted-foreground">Paths</div>
+          </div>
         </div>
-        <div className="flex items-center gap-2.5 p-2.5 rounded-xl bg-background/40 border border-border/40">
-          <CheckCircle2 className="w-4 h-4 text-success/70" />
-          <span className="text-xs font-mono text-foreground tracking-wider">{state.foundPaths.length + state.sensitiveFiles.length}</span>
+        <div className="flex items-center gap-2.5 px-2.5 py-2 win-subsurface">
+          <CheckmarkCircle16Regular className="w-4 h-4 text-success shrink-0" />
+          <div className="min-w-0">
+            <div className="text-[12.5px] font-mono tabular-nums font-medium text-foreground">
+              {state.foundPaths.length + state.sensitiveFiles.length}
+            </div>
+            <div className="text-[11.5px] text-muted-foreground">Found</div>
+          </div>
         </div>
-        <div className="flex items-center gap-2.5 p-2.5 rounded-xl bg-background/40 border border-border/40">
-          <Filter className="w-4 h-4 text-muted-foreground/60" />
-          <span className="text-xs font-mono text-foreground tracking-wider">{state.filteredCount}</span>
+        <div className="flex items-center gap-2.5 px-2.5 py-2 win-subsurface">
+          <Filter16Regular className="w-4 h-4 text-muted-foreground shrink-0" />
+          <div className="min-w-0">
+            <div className="text-[12.5px] font-mono tabular-nums font-medium text-foreground">
+              {state.filteredCount}
+            </div>
+            <div className="text-[11.5px] text-muted-foreground">Filtered</div>
+          </div>
         </div>
       </div>
-    </div>
+    </section>
   );
 }

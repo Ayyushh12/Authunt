@@ -14,8 +14,36 @@ export default {
     },
     extend: {
       fontFamily: {
-        sans: ['Inter', 'system-ui', 'sans-serif'],
-        mono: ['JetBrains Mono', 'Fira Code', 'monospace'],
+        sans: [
+          "'Segoe UI Variable Text'",
+          "'Segoe UI Variable'",
+          "-apple-system",
+          "BlinkMacSystemFont",
+          "'SF Pro Text'",
+          "'Segoe UI'",
+          "system-ui",
+          "sans-serif",
+        ],
+        display: [
+          "'Segoe UI Variable Display'",
+          "'Segoe UI Variable'",
+          "-apple-system",
+          "BlinkMacSystemFont",
+          "'SF Pro Display'",
+          "'Segoe UI'",
+          "system-ui",
+          "sans-serif",
+        ],
+        mono: [
+          "'Cascadia Code'",
+          "'Cascadia Mono'",
+          "ui-monospace",
+          "'SF Mono'",
+          "'SFMono-Regular'",
+          "Menlo",
+          "Consolas",
+          "monospace",
+        ],
       },
       colors: {
         border: "hsl(var(--border))",
@@ -64,13 +92,9 @@ export default {
           foreground: "hsl(var(--critical-foreground))",
         },
         terminal: {
-          bg: "hsl(var(--terminal-bg))",
-          text: "hsl(var(--terminal-text))",
-          cursor: "hsl(var(--terminal-cursor))",
-        },
-        glass: {
-          bg: "hsl(var(--glass-bg))",
-          border: "hsl(var(--glass-border))",
+          bg: "var(--surface-terminal)",
+          text: "var(--terminal-fg)",
+          cursor: "var(--accent-indicator)",
         },
         sidebar: {
           DEFAULT: "hsl(var(--sidebar-background))",
@@ -84,9 +108,14 @@ export default {
         },
       },
       borderRadius: {
+        xl: "calc(var(--radius) + 4px)",
         lg: "var(--radius)",
         md: "calc(var(--radius) - 2px)",
         sm: "calc(var(--radius) - 4px)",
+      },
+      transitionTimingFunction: {
+        fluent: "cubic-bezier(0.1, 0.9, 0.2, 1)",
+        apple: "cubic-bezier(0.22, 1, 0.36, 1)",
       },
       keyframes: {
         "accordion-down": {
@@ -97,30 +126,20 @@ export default {
           from: { height: "var(--radix-accordion-content-height)" },
           to: { height: "0" },
         },
-        "fade-in": {
-          "0%": { opacity: "0", transform: "translateY(4px)" },
-          "100%": { opacity: "1", transform: "translateY(0)" },
+        "view-enter": {
+          from: { opacity: "0", transform: "translate3d(0, 4px, 0)" },
+          to: { opacity: "1", transform: "translate3d(0, 0, 0)" },
         },
-        "slide-in": {
-          "0%": { transform: "translateX(-100%)" },
-          "100%": { transform: "translateX(0)" },
-        },
-        "slide-up": {
-          "0%": { opacity: "0", transform: "translateY(8px)" },
-          "100%": { opacity: "1", transform: "translateY(0)" },
-        },
-        "confidence-fill": {
-          "0%": { transform: "scaleX(0)" },
-          "100%": { transform: "scaleX(var(--confidence-scale))" },
+        "row-enter": {
+          from: { opacity: "0", transform: "translate3d(0, 3px, 0)" },
+          to: { opacity: "1", transform: "translate3d(0, 0, 0)" },
         },
       },
       animation: {
-        "accordion-down": "accordion-down 0.2s ease-out",
-        "accordion-up": "accordion-up 0.2s ease-out",
-        "fade-in": "fade-in 0.2s ease-out",
-        "slide-in": "slide-in 0.3s ease-out",
-        "slide-up": "slide-up 0.2s ease-out",
-        "confidence-fill": "confidence-fill 0.6s ease-out",
+        "accordion-down": "accordion-down 0.18s cubic-bezier(0.1, 0.9, 0.2, 1)",
+        "accordion-up": "accordion-up 0.15s cubic-bezier(0.1, 0.9, 0.2, 1)",
+        "view-enter": "view-enter 0.16s cubic-bezier(0.1, 0.9, 0.2, 1) both",
+        "row-enter": "row-enter 0.16s cubic-bezier(0.1, 0.9, 0.2, 1) both",
       },
     },
   },

@@ -1,622 +1,1103 @@
 import jsPDF from 'jspdf';
-import autoTable from 'jspdf-autotable';
+import autoTable, { CellHookData } from 'jspdf-autotable';
 import { ScanState } from '@/types/scan';
 
-export function generatePDFReport(state: ScanState): void {
-  const doc = new jsPDF();
-  const { domain, foundPaths, analysis, startTime, endTime, scannedPaths, totalPaths, validatedCount, filteredCount, baseline, techFingerprint, sensitiveFiles, deepIntel } = state;
-
-  const colors = {
-    primary: [59, 130, 246] as [number, number, number],
-    secondary: [99, 102, 241] as [number, number, number],
-    success: [34, 197, 94] as [number, number, number],
-    warning: [234, 179, 8] as [number, number, number],
-    danger: [239, 68, 68] as [number, number, number],
-    orange: [251, 146, 60] as [number, number, number],
-    dark: [12, 18, 32] as [number, number, number],
-    darkAlt: [26, 35, 52] as [number, number, number],
-    light: [226, 232, 240] as [number, number, number],
-    muted: [100, 116, 139] as [number, number, number],
-    white: [255, 255, 255] as [number, number, number],
-  };
-
-  let yPos = 0;
-
-  // ============================================
-  // COVER PAGE
-  // ============================================
-  doc.setFillColor(...colors.dark);
-  doc.rect(0, 0, 210, 297, 'F');
-
-  // Accent gradient bar
-  doc.setFillColor(...colors.primary);
-  doc.rect(0, 82, 210, 3, 'F');
-  doc.setFillColor(...colors.secondary);
-  doc.rect(0, 85, 210, 1, 'F');
-
-  // Brand
-  doc.setTextColor(255, 255, 255);
-  doc.setFontSize(44);
-  doc.setFont('helvetica', 'bold');
-  doc.text('AuthHunt', 105, 50, { align: 'center' });
-
-  doc.setFontSize(11);
-  doc.setFont('helvetica', 'normal');
-  doc.setTextColor(...colors.muted);
-  doc.text('ENTERPRISE SECURITY ASSESSMENT  ·  v4.0', 105, 65, { align: 'center' });
-
-  // Report title
-  doc.setTextColor(255, 255, 255);
-  doc.setFontSize(22);
-  doc.setFont('helvetica', 'bold');
-  doc.text('Security Scan Report', 105, 115, { align: 'center' });
-
-  doc.setFontSize(15);
-  doc.setFont('helvetica', 'normal');
-  doc.setTextColor(...colors.light);
-  doc.text(domain, 105, 132, { align: 'center' });
-
-  // Report metadata box
-  doc.setFillColor(...colors.darkAlt);
-  doc.roundedRect(35, 150, 140, 65, 3, 3, 'F');
-
-  doc.setFontSize(10);
-  const metaItems = [
-    { label: 'Generated', value: new Date().toLocaleString() },
-    { label: 'Duration', value: startTime && endTime ? `${Math.round((endTime.getTime() - startTime.getTime()) / 1000)} seconds` : 'N/A' },
-    { label: 'Paths Scanned', value: `${scannedPaths}/${totalPaths}` },
-    { label: 'Findings', value: `${foundPaths.length} admin, ${sensitiveFiles?.length || 0} files` },
-    { label: 'Scan Mode', value: state.scanMode?.toUpperCase() || 'BOTH' },
-  ];
-
-  metaItems.forEach((item, i) => {
-    doc.setTextColor(...colors.muted);
-    doc.text(item.label + ':', 45, 165 + (i * 11));
-    doc.setTextColor(255, 255, 255);
-    doc.text(item.value, 100, 165 + (i * 11));
-  });
-
-  // Risk badge
-  if (analysis) {
-    const riskColors: Record<string, [number, number, number]> = {
-      'LOW': colors.success,
-      'MEDIUM': colors.warning,
-      'HIGH': colors.orange,
-      'CRITICAL': colors.danger
-    };
-
-    const riskColor = riskColors[analysis.riskLevel] || colors.muted;
-    doc.setFillColor(...riskColor);
-    doc.roundedRect(72, 228, 66, 28, 4, 4, 'F');
-
-    doc.setTextColor(255, 255, 255);
-    doc.setFontSize(16);
-    doc.setFont('helvetica', 'bold');
-    doc.text(analysis.riskLevel, 105, 244, { align: 'center' });
-
-    doc.setFontSize(8);
-    doc.setFont('helvetica', 'normal');
-    doc.text(`${analysis.confidenceScore}% CONFIDENCE`, 105, 252, { align: 'center' });
-  }
-
-  // Footer
-  doc.setTextColor(...colors.muted);
-  doc.setFontSize(7);
-  doc.text('CONFIDENTIAL — For authorized recipients only', 105, 285, { align: 'center' });
-
-  // ============================================
-  // EXECUTIVE SUMMARY
-  // ============================================
-  doc.addPage();
-  yPos = 20;
-
-  doc.setFillColor(...colors.dark);
-  doc.rect(0, 0, 210, 35, 'F');
-  doc.setFillColor(...colors.primary);
-  doc.rect(0, 35, 210, 2, 'F');
-
-  doc.setTextColor(255, 255, 255);
-  doc.setFontSize(18);
-  doc.setFont('helvetica', 'bold');
-  doc.text('Executive Summary', 20, 24);
-
-  yPos = 50;
-
-  // Stats cards
-  const stats = [
-    { label: 'Validated', value: validatedCount.toString(), color: colors.success },
-    { label: 'Filtered', value: filteredCount.toString(), color: colors.muted },
-    { label: 'Files', value: (sensitiveFiles?.length || 0).toString(), color: colors.orange },
-    { label: 'Confidence', value: `${analysis?.confidenceScore || 0}%`, color: colors.primary },
-  ];
-
-  const statsWidth = 40;
-  const statsGap = 7;
-
-  stats.forEach((stat, i) => {
-    const x = 20 + (i * (statsWidth + statsGap));
-    doc.setFillColor(...colors.darkAlt);
-    doc.roundedRect(x, yPos, statsWidth, 28, 2, 2, 'F');
-
-    doc.setTextColor(...stat.color);
-    doc.setFontSize(18);
-    doc.setFont('helvetica', 'bold');
-    doc.text(stat.value, x + statsWidth / 2, yPos + 13, { align: 'center' });
-
-    doc.setTextColor(...colors.muted);
-    doc.setFontSize(7);
-    doc.setFont('helvetica', 'normal');
-    doc.text(stat.label.toUpperCase(), x + statsWidth / 2, yPos + 22, { align: 'center' });
-  });
-
-  yPos += 42;
-
-  // Analysis paragraphs
-  if (analysis) {
-    doc.setTextColor(...colors.primary);
-    doc.setFontSize(13);
-    doc.setFont('helvetica', 'bold');
-    doc.text('Risk Assessment', 20, yPos);
-    yPos += 10;
-
-    doc.setTextColor(60, 60, 60);
-    doc.setFontSize(9.5);
-    doc.setFont('helvetica', 'normal');
-    const summaryLines = doc.splitTextToSize(analysis.summary || 'No summary available.', 170);
-    doc.text(summaryLines, 20, yPos);
-    yPos += summaryLines.length * 4.5 + 10;
-
-    doc.setTextColor(...colors.primary);
-    doc.setFontSize(13);
-    doc.setFont('helvetica', 'bold');
-    doc.text('Technical Analysis', 20, yPos);
-    yPos += 10;
-
-    doc.setTextColor(60, 60, 60);
-    doc.setFontSize(9);
-    doc.setFont('helvetica', 'normal');
-    const techLines = doc.splitTextToSize(analysis.technicalExplanation || 'No details available.', 170);
-    doc.text(techLines, 20, yPos);
-    yPos += techLines.length * 4.5 + 12;
-  }
-
-  // ============================================
-  // TECHNOLOGY EVIDENCE
-  // ============================================
-  if (techFingerprint && techFingerprint.technologies.length > 0) {
-    if (yPos > 200) {
-      doc.addPage();
-      yPos = 45;
-      drawPageHeader(doc, 'Technology Evidence', colors);
-    }
-
-    doc.setTextColor(...colors.primary);
-    doc.setFontSize(13);
-    doc.setFont('helvetica', 'bold');
-    doc.text('Technology Fingerprint', 20, yPos);
-    yPos += 8;
-
-    // Tech stack summary
-    doc.setFillColor(...colors.darkAlt);
-    const techItems = [
-      techFingerprint.server && `Server: ${techFingerprint.server}`,
-      techFingerprint.backend && `Backend: ${techFingerprint.backend}`,
-      techFingerprint.cms && `CMS: ${techFingerprint.cms}`,
-      techFingerprint.framework && `Framework: ${techFingerprint.framework}`,
-      techFingerprint.adminFramework && `Panel: ${techFingerprint.adminFramework}`,
-    ].filter(Boolean);
-
-    const boxHeight = Math.max(30, 10 + techItems.length * 7);
-    doc.roundedRect(20, yPos, 170, boxHeight, 2, 2, 'F');
-
-    doc.setTextColor(255, 255, 255);
-    doc.setFontSize(9);
-    techItems.forEach((item, i) => {
-      if (item) doc.text('• ' + item, 28, yPos + 8 + (i * 7));
-    });
-
-    doc.setTextColor(...colors.muted);
-    doc.setFontSize(8);
-    doc.text(`Overall Confidence: ${techFingerprint.confidence}%`, 28, yPos + boxHeight - 4);
-
-    yPos += boxHeight + 10;
-
-    // Evidence detail for top detections
-    if (techFingerprint.detectedStack && techFingerprint.detectedStack.length > 0) {
-      doc.setTextColor(60, 60, 60);
-      doc.setFontSize(9);
-      doc.setFont('helvetica', 'bold');
-      doc.text('Detection Evidence:', 20, yPos);
-      yPos += 6;
-      doc.setFont('helvetica', 'normal');
-
-      for (const tech of techFingerprint.detectedStack.slice(0, 5)) {
-        if (yPos > 270) break;
-        doc.setTextColor(...colors.primary);
-        doc.setFontSize(9);
-        doc.text(`${tech.name} (${tech.confidence}%)`, 24, yPos);
-        yPos += 5;
-
-        doc.setTextColor(...colors.muted);
-        doc.setFontSize(8);
-        for (const ev of tech.evidence.slice(0, 2)) {
-          doc.text(`  └─ ${ev.source}: ${ev.detail}`, 28, yPos);
-          yPos += 4;
-        }
-        yPos += 3;
-      }
-    }
-
-    yPos += 8;
-  }
-
-  // Baseline
-  if (baseline) {
-    if (yPos > 240) {
-      doc.addPage();
-      yPos = 45;
-      drawPageHeader(doc, 'Baseline Information', colors);
-    }
-
-    doc.setTextColor(...colors.primary);
-    doc.setFontSize(13);
-    doc.setFont('helvetica', 'bold');
-    doc.text('Baseline Fingerprint', 20, yPos);
-    yPos += 8;
-
-    doc.setTextColor(60, 60, 60);
-    doc.setFontSize(9);
-    doc.setFont('helvetica', 'normal');
-    doc.text(`• Baseline Status: HTTP ${baseline.statusCode}`, 25, yPos); yPos += 5;
-    doc.text(`• Content Length: ${baseline.contentLength} bytes`, 25, yPos); yPos += 5;
-    doc.text(`• Custom 404: ${baseline.isCustom404 ? 'Yes — soft 404s auto-filtered' : 'No — standard behavior'}`, 25, yPos); yPos += 5;
-    if (baseline.title) {
-      doc.text(`• Page Title: "${baseline.title}"`, 25, yPos); yPos += 5;
-    }
-    yPos += 10;
-  }
-
-  // ============================================
-  // CONFIDENCE LEGEND
-  // ============================================
-  if (yPos > 230) {
-    doc.addPage();
-    yPos = 45;
-    drawPageHeader(doc, 'Scoring Methodology', colors);
-  }
-
-  doc.setTextColor(...colors.primary);
-  doc.setFontSize(13);
-  doc.setFont('helvetica', 'bold');
-  doc.text('Confidence Scoring Legend', 20, yPos);
-  yPos += 10;
-
-  const legendItems = [
-    { range: '90–100%', label: 'Verified', color: colors.success, desc: 'Multiple strong signals confirmed (password field, auth header, framework match)' },
-    { range: '70–89%', label: 'Likely', color: colors.warning, desc: 'Significant indicators present (login form, redirect to auth, admin keywords)' },
-    { range: '40–69%', label: 'Possible', color: colors.orange, desc: 'Some indicators detected but requires manual verification' },
-    { range: '<40%', label: 'Informational', color: colors.muted, desc: 'Minimal indicators — content diverged from baseline but lacks strong signals' },
-  ];
-
-  legendItems.forEach((item) => {
-    doc.setFillColor(...item.color);
-    doc.circle(25, yPos - 1, 3, 'F');
-
-    doc.setTextColor(60, 60, 60);
-    doc.setFontSize(10);
-    doc.setFont('helvetica', 'bold');
-    doc.text(`${item.range} — ${item.label}`, 32, yPos);
-    yPos += 5;
-
-    doc.setFontSize(8);
-    doc.setFont('helvetica', 'normal');
-    doc.setTextColor(...colors.muted);
-    doc.text(item.desc, 32, yPos);
-    yPos += 10;
-  });
-
-  yPos += 5;
-
-  // ============================================
-  // ADMIN PATHS TABLE
-  // ============================================
-  if (foundPaths.length > 0) {
-    doc.addPage();
-    drawPageHeader(doc, 'Validated Admin Endpoints', colors, colors.success);
-
-    doc.setFontSize(10);
-    doc.setFont('helvetica', 'normal');
-    doc.setTextColor(...colors.muted);
-    doc.text(`${foundPaths.length} endpoints discovered and validated`, 145, 24);
-
-    autoTable(doc, {
-      startY: 45,
-      head: [['Path', 'Classification', 'Confidence', 'Response', 'Signals', 'Source']],
-      body: foundPaths.map(p => [
-        p.path,
-        p.finalClassification || p.statusBehavior || p.statusCode.toString(),
-        `${p.confidenceScore || 0}%`,
-        `${p.responseTime}ms`,
-        [
-          p.hasLoginForm ? 'Login' : '',
-          p.hasPasswordField ? 'PWD' : '',
-          p.hasCsrfToken ? 'CSRF' : '',
-          p.hasAuthHeader ? 'Auth' : '',
-        ].filter(Boolean).join(', ') || '—',
-        p.source || '—',
-      ]),
-      headStyles: {
-        fillColor: colors.primary,
-        textColor: colors.white,
-        fontStyle: 'bold',
-        fontSize: 8,
-        cellPadding: 4,
-      },
-      bodyStyles: {
-        textColor: colors.dark,
-        fontSize: 7.5,
-        cellPadding: 3,
-      },
-      alternateRowStyles: {
-        fillColor: [245, 247, 250],
-      },
-      columnStyles: {
-        0: { cellWidth: 42 },
-        1: { cellWidth: 35 },
-        2: { cellWidth: 18 },
-        3: { cellWidth: 18 },
-        4: { cellWidth: 42 },
-        5: { cellWidth: 18 },
-      },
-      styles: {
-        lineColor: [220, 220, 220],
-        lineWidth: 0.1,
-        overflow: 'ellipsize',
-      },
-      theme: 'grid',
-      didParseCell: function (data) {
-        if (data.section === 'body' && data.column.index === 2) {
-          const confidence = parseInt(data.cell.raw?.toString() || '0');
-          if (confidence >= 80) {
-            data.cell.styles.textColor = colors.success;
-            data.cell.styles.fontStyle = 'bold';
-          } else if (confidence >= 50) {
-            data.cell.styles.textColor = colors.warning;
-          } else {
-            data.cell.styles.textColor = colors.muted;
-          }
-        }
-      }
-    });
-  }
-
-  // ============================================
-  // SENSITIVE FILES TABLE
-  // ============================================
-  if (sensitiveFiles && sensitiveFiles.length > 0) {
-    doc.addPage();
-    drawPageHeader(doc, 'Sensitive Files Discovered', colors, colors.orange);
-
-    const criticalCount = sensitiveFiles.filter(f => f.severity === 'critical').length;
-    const highCount = sensitiveFiles.filter(f => f.severity === 'high').length;
-
-    doc.setFontSize(10);
-    doc.setFont('helvetica', 'normal');
-    doc.setTextColor(...colors.muted);
-    doc.text(`${criticalCount} critical · ${highCount} high severity`, 140, 24);
-
-    autoTable(doc, {
-      startY: 45,
-      head: [['Path', 'Severity', 'Category', 'Size', 'Validation']],
-      body: sensitiveFiles.map(f => [
-        f.path,
-        f.severity.toUpperCase(),
-        f.category,
-        `${f.contentLength}b`,
-        f.validationReason,
-      ]),
-      headStyles: {
-        fillColor: colors.orange,
-        textColor: colors.white,
-        fontStyle: 'bold',
-        fontSize: 8,
-        cellPadding: 4,
-      },
-      bodyStyles: {
-        textColor: colors.dark,
-        fontSize: 7.5,
-        cellPadding: 3,
-      },
-      alternateRowStyles: {
-        fillColor: [255, 251, 235],
-      },
-      columnStyles: {
-        0: { cellWidth: 48 },
-        1: { cellWidth: 20 },
-        2: { cellWidth: 22 },
-        3: { cellWidth: 20 },
-        4: { cellWidth: 63 },
-      },
-      styles: {
-        lineColor: [220, 220, 220],
-        lineWidth: 0.1,
-        overflow: 'ellipsize',
-      },
-      theme: 'grid',
-      didParseCell: function (data) {
-        if (data.section === 'body' && data.column.index === 1) {
-          const severity = data.cell.raw?.toString().toLowerCase() || '';
-          if (severity === 'critical') {
-            data.cell.styles.textColor = colors.danger;
-            data.cell.styles.fontStyle = 'bold';
-          } else if (severity === 'high') {
-            data.cell.styles.textColor = colors.orange;
-            data.cell.styles.fontStyle = 'bold';
-          } else if (severity === 'medium') {
-            data.cell.styles.textColor = colors.warning;
-          }
-        }
-      }
-    });
-  }
-
-  // ============================================
-  // RECOMMENDATIONS
-  // ============================================
-  if (analysis?.securityRecommendations && analysis.securityRecommendations.length > 0) {
-    doc.addPage();
-    drawPageHeader(doc, 'Security Recommendations', colors, colors.secondary);
-
-    yPos = 50;
-
-    analysis.securityRecommendations.forEach((rec, i) => {
-      if (yPos > 270) {
-        doc.addPage();
-        yPos = 30;
-      }
-
-      doc.setFillColor(245, 247, 250);
-      const recLines = doc.splitTextToSize(rec, 145);
-      const cardHeight = Math.max(16, 6 + recLines.length * 4);
-      doc.roundedRect(20, yPos, 170, cardHeight, 2, 2, 'F');
-
-      doc.setFillColor(...colors.primary);
-      doc.circle(30, yPos + cardHeight / 2, 5, 'F');
-      doc.setTextColor(255, 255, 255);
-      doc.setFontSize(9);
-      doc.setFont('helvetica', 'bold');
-      doc.text((i + 1).toString(), 30, yPos + cardHeight / 2 + 3, { align: 'center' });
-
-      doc.setTextColor(60, 60, 60);
-      doc.setFontSize(9);
-      doc.setFont('helvetica', 'normal');
-      doc.text(recLines, 42, yPos + 6);
-
-      yPos += cardHeight + 5;
-    });
-  }
-
-  // ============================================
-  // DEEP INTELLIGENCE STATS
-  // ============================================
-  if (deepIntel) {
-    doc.addPage();
-    drawPageHeader(doc, 'Deep Intelligence Analysis', colors, colors.secondary);
-
-    yPos = 50;
-
-    const intelStats = [
-      { label: 'JavaScript Files Parsed', value: deepIntel.stats.jsFilesParsed.toString() },
-      { label: 'Endpoints Extracted', value: deepIntel.stats.endpointsExtracted.toString() },
-      { label: 'API Routes Found', value: deepIntel.stats.apiRoutesFound.toString() },
-      { label: 'Backup/Config Variants', value: deepIntel.stats.backupVariantsGenerated.toString() },
-      { label: 'Total Intelligence Paths', value: deepIntel.totalIntelPaths.toString() },
-    ];
-
-    intelStats.forEach((stat, i) => {
-      doc.setFillColor(i % 2 === 0 ? 245 : 250, 247, 250);
-      doc.rect(20, yPos, 170, 12, 'F');
-
-      doc.setTextColor(60, 60, 60);
-      doc.setFontSize(9);
-      doc.text(stat.label, 25, yPos + 8);
-
-      doc.setTextColor(...colors.primary);
-      doc.setFont('helvetica', 'bold');
-      doc.text(stat.value, 180, yPos + 8, { align: 'right' });
-      doc.setFont('helvetica', 'normal');
-
-      yPos += 12;
-    });
-  }
-
-  // ============================================
-  // PAGE NUMBERS
-  // ============================================
-  const pageCount = doc.getNumberOfPages();
-  for (let i = 1; i <= pageCount; i++) {
-    doc.setPage(i);
-    if (i === 1) continue;
-
-    doc.setFillColor(...colors.dark);
-    doc.rect(0, 287, 210, 10, 'F');
-
-    doc.setTextColor(...colors.muted);
-    doc.setFontSize(7);
-    doc.text(`AuthHunt v4.0 — ${domain}`, 20, 293);
-    doc.text(`Page ${i} of ${pageCount}`, 190, 293, { align: 'right' });
-  }
-
-  const filename = `authhunt-${domain.replace(/[^a-z0-9]/gi, '-')}-${new Date().toISOString().split('T')[0]}.pdf`;
-  doc.save(filename);
+type RGB = [number, number, number];
+export type ReportPalette = 'windows' | 'apple' | 'monochrome';
+
+interface PaletteTokens {
+  paper: RGB;
+  ink: RGB;
+  body: RGB;
+  muted: RGB;
+  rule: RGB;
+  ruleStrong: RGB;
+  surface: RGB;
+  surfaceAlt: RGB;
+  accent: RGB;
+  accentSoft: RGB;
+  accentBorder: RGB;
+  white: RGB;
+  critical: { ink: RGB; bg: RGB; border: RGB };
+  high: { ink: RGB; bg: RGB; border: RGB };
+  medium: { ink: RGB; bg: RGB; border: RGB };
+  ok: { ink: RGB; bg: RGB; border: RGB };
 }
 
-// Helper: draw consistent page header
-function drawPageHeader(
-  doc: jsPDF,
-  title: string,
-  colors: Record<string, [number, number, number]>,
-  accentColor?: [number, number, number]
-) {
-  doc.setFillColor(...colors.dark);
-  doc.rect(0, 0, 210, 35, 'F');
-  doc.setFillColor(...(accentColor || colors.primary));
-  doc.rect(0, 35, 210, 2, 'F');
+type JsPDFWithAutoTable = jsPDF & {
+  lastAutoTable?: { finalY: number };
+};
 
-  doc.setTextColor(255, 255, 255);
-  doc.setFontSize(18);
+const PAGE_W = 210;
+const PAGE_H = 297;
+const MARGIN_X = 18;
+const CONTENT_W = PAGE_W - MARGIN_X * 2; // 174mm
+const TOP_Y = 26;
+const BOTTOM_LIMIT = 274;
+const VERSION = '4.1.0';
+
+function detectActivePalette(explicit?: ReportPalette): ReportPalette {
+  if (explicit) return explicit;
+  if (typeof document !== 'undefined') {
+    const attr = document.documentElement.getAttribute('data-palette');
+    if (attr === 'apple' || attr === 'monochrome' || attr === 'windows') {
+      return attr;
+    }
+  }
+  return 'windows';
+}
+
+function getPaletteTokens(palette: ReportPalette): PaletteTokens {
+  const accentMap: Record<ReportPalette, { accent: RGB; soft: RGB; border: RGB }> = {
+    windows: {
+      accent: [204, 70, 25], // Print-safe Burnt Burp Orange (#CC4619)
+      soft: [254, 244, 240],
+      border: [244, 206, 190],
+    },
+    apple: {
+      accent: [20, 88, 198], // Restrained Apple Technical Blue
+      soft: [240, 245, 253],
+      border: [196, 215, 246],
+    },
+    monochrome: {
+      accent: [24, 24, 27], // Obsidian Ink (#18181B)
+      soft: [244, 244, 245],
+      border: [212, 212, 216],
+    },
+  };
+
+  const themeAccent = accentMap[palette];
+
+  return {
+    paper: [255, 255, 255],
+    ink: [17, 18, 20],
+    body: [56, 58, 64],
+    muted: [104, 107, 115],
+    rule: [226, 228, 232],
+    ruleStrong: [201, 205, 212],
+    surface: [246, 247, 249],
+    surfaceAlt: [250, 251, 252],
+    accent: themeAccent.accent,
+    accentSoft: themeAccent.soft,
+    accentBorder: themeAccent.border,
+    white: [255, 255, 255],
+    critical: { ink: [153, 27, 27], bg: [254, 242, 242], border: [244, 199, 199] },
+    high: { ink: [154, 52, 18], bg: [255, 247, 237], border: [245, 211, 178] },
+    medium: { ink: [133, 77, 14], bg: [254, 252, 232], border: [236, 216, 146] },
+    ok: { ink: [22, 101, 52], bg: [240, 253, 244], border: [187, 239, 204] },
+  };
+}
+
+function formatDurationText(startTime: Date | null, endTime: Date | null): string {
+  if (!startTime || !endTime) return 'N/A';
+  const secs = Math.max(0, Math.round((endTime.getTime() - startTime.getTime()) / 1000));
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  return `${mins}m ${rem}s`;
+}
+
+function formatScanMode(mode?: ScanState['scanMode']): string {
+  switch (mode) {
+    case 'admin':
+      return 'Admin Entry Discovery';
+    case 'files':
+      return 'Sensitive Artifacts Audit';
+    default:
+      return 'Combined (Admin + Sensitive Files)';
+  }
+}
+
+function formatClassification(raw?: string): string {
+  switch (raw) {
+    case 'VERIFIED_ADMIN':
+      return 'Verified Admin';
+    case 'POSSIBLE_ENDPOINT':
+      return 'Possible Endpoint';
+    case 'PROTECTED_RESOURCE':
+      return 'Protected Resource';
+    case 'WAF_PROTECTED':
+      return 'WAF Protected';
+    case 'RATE_LIMITED':
+      return 'Rate Limited';
+    case 'SOFT_404':
+      return 'Soft 404';
+    case 'ERROR_BACKEND':
+      return 'Backend Error';
+    default:
+      return raw || 'Observed';
+  }
+}
+
+function sanitizePdfText(input?: string | null): string {
+  if (!input) return '';
+  return input
+    .replace(/\r\n?/g, '\n')
+    .replace(/\t/g, '  ')
+    .replace(/→/g, '->')
+    .replace(/←/g, '<-')
+    .replace(/≤/g, '<=')
+    .replace(/≥/g, '>=')
+    .replace(/[•◦▪▫●○]/g, '-')
+    .replace(/[^\x20-\x7E\xA0-\xFF\n—–‘’“”…]/g, '')
+    .trim();
+}
+
+function buildReportId(domain: string, now: Date): string {
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  const slug = domain.replace(/[^a-z0-9]/gi, '').slice(0, 6).toUpperCase() || 'TARGET';
+  return `AH-${y}${m}${d}-${slug}`;
+}
+
+export function generatePDFReport(
+  state: ScanState,
+  options?: { palette?: ReportPalette; skipSave?: boolean }
+): jsPDF {
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' }) as JsPDFWithAutoTable;
+  const paletteName = detectActivePalette(options?.palette);
+  const t = getPaletteTokens(paletteName);
+
+  const {
+    domain: rawDomain,
+    foundPaths,
+    analysis,
+    startTime,
+    endTime,
+    scannedPaths,
+    totalPaths,
+    validatedCount,
+    filteredCount,
+    baseline,
+    techFingerprint,
+    sensitiveFiles,
+    deepIntel,
+  } = state;
+
+  const domain = sanitizePdfText(rawDomain) || 'Target Origin';
+  const generatedAt = new Date();
+  const safeFiles = sensitiveFiles ?? [];
+  const criticalFilesCount = safeFiles.filter((f) => f.severity === 'critical').length;
+  const highFilesCount = safeFiles.filter((f) => f.severity === 'high').length;
+  const recommendations = (analysis?.securityRecommendations ?? [])
+    .filter((rec): rec is string => typeof rec === 'string' && rec.trim().length > 0)
+    .map((rec) => sanitizePdfText(rec))
+    .filter((rec) => rec.length > 0);
+
+  let y = TOP_Y;
+
+  const ensureSpace = (neededHeight: number) => {
+    if (y + neededHeight > BOTTOM_LIMIT) {
+      doc.addPage();
+      y = TOP_Y;
+    }
+  };
+
+  const drawSectionHeader = (
+    index: string,
+    title: string,
+    subtitle?: string,
+    minFollowHeight = 28
+  ) => {
+    ensureSpace((subtitle ? 24 : 18) + minFollowHeight);
+    doc.setFont('courier', 'bold');
+    doc.setFontSize(8.5);
+    doc.setTextColor(...t.accent);
+    doc.text(index, MARGIN_X, y);
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(14);
+    doc.setTextColor(...t.ink);
+    doc.text(title, MARGIN_X + 10, y);
+
+    y += 2.5;
+    doc.setDrawColor(...t.accent);
+    doc.setLineWidth(0.55);
+    doc.line(MARGIN_X, y, MARGIN_X + 14, y);
+    doc.setDrawColor(...t.rule);
+    doc.setLineWidth(0.25);
+    doc.line(MARGIN_X + 14, y, MARGIN_X + CONTENT_W, y);
+    y += 6;
+
+    if (subtitle) {
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(8.5);
+      doc.setTextColor(...t.muted);
+      const subLines = doc.splitTextToSize(subtitle, CONTENT_W) as string[];
+      doc.text(subLines, MARGIN_X, y);
+      y += subLines.length * 4 + 4;
+    }
+  };
+
+  const drawSubheading = (label: string, minFollowHeight = 22) => {
+    ensureSpace(12 + minFollowHeight);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10.5);
+    doc.setTextColor(...t.ink);
+    doc.text(label, MARGIN_X, y);
+    y += 5.5;
+  };
+
+  const drawWrappedProse = (text: string, fontSize = 9.5, lineHeight = 4.6) => {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(fontSize);
+    doc.setTextColor(...t.body);
+    const cleaned = sanitizePdfText(text);
+    const paragraphs = cleaned.split(/\n+/).filter((p) => p.trim().length > 0);
+    for (const para of paragraphs) {
+      const lines = doc.splitTextToSize(para, CONTENT_W) as string[];
+      for (const line of lines) {
+        ensureSpace(lineHeight + 2);
+        doc.text(line, MARGIN_X, y);
+        y += lineHeight;
+      }
+      y += 2.5;
+    }
+  };
+
+  const baseTableStyles = {
+    font: 'helvetica',
+    fontSize: 8,
+    cellPadding: { top: 3, right: 3, bottom: 3, left: 3 },
+    lineColor: t.rule,
+    lineWidth: 0.2,
+    textColor: t.body,
+    overflow: 'linebreak' as const,
+    valign: 'top' as const,
+  };
+
+  // =========================================================================
+  // COVER PAGE (Editorial Institutional Whitepaper Layout)
+  // =========================================================================
+  doc.setFillColor(...t.paper);
+  doc.rect(0, 0, PAGE_W, PAGE_H, 'F');
+
+  // Top inset architectural rule
+  doc.setFillColor(...t.accent);
+  doc.rect(MARGIN_X, 16, CONTENT_W, 0.9, 'F');
+
+  // Masthead row
   doc.setFont('helvetica', 'bold');
-  doc.text(title, 20, 24);
+  doc.setFontSize(11);
+  doc.setTextColor(...t.ink);
+  const brandTitle = 'AuthHunt';
+  doc.text(brandTitle, MARGIN_X, 26);
+  const brandW = doc.getTextWidth(brandTitle);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9);
+  doc.setTextColor(...t.muted);
+  doc.text('·  Attack Surface Assessment', MARGIN_X + brandW + 3, 26);
+
+  // Boxed classification tag (sharp rectangular tag, no pill/dot)
+  const tagText = 'CONFIDENTIAL';
+  doc.setFont('courier', 'bold');
+  doc.setFontSize(7.5);
+  const tagW = 26;
+  doc.setFillColor(...t.surface);
+  doc.setDrawColor(...t.ruleStrong);
+  doc.setLineWidth(0.25);
+  doc.roundedRect(MARGIN_X + CONTENT_W - tagW, 20.5, tagW, 6.5, 1, 1, 'FD');
+  doc.setTextColor(...t.body);
+  doc.text(tagText, MARGIN_X + CONTENT_W - tagW / 2, 24.8, { align: 'center' });
+
+  // Cover main title block
+  let cy = 54;
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.5);
+  doc.setTextColor(...t.accent);
+  doc.text('SECURITY ASSESSMENT REPORT', MARGIN_X, cy);
+  cy += 9;
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(24);
+  doc.setTextColor(...t.ink);
+  const domainLines = doc.splitTextToSize(domain || 'Target Origin', CONTENT_W) as string[];
+  doc.text(domainLines, MARGIN_X, cy);
+  cy += domainLines.length * 9.5 + 2;
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(10.5);
+  doc.setTextColor(...t.muted);
+  const subtitleLines = doc.splitTextToSize(
+    'Administrative endpoint verification, exposed artifact analysis, and baseline telemetry.',
+    CONTENT_W
+  ) as string[];
+  doc.text(subtitleLines, MARGIN_X, cy);
+  cy += subtitleLines.length * 5 + 10;
+
+  // 4-Column Executive KPI Strip
+  const kpiGap = 3.5;
+  const kpiW = (CONTENT_W - kpiGap * 3) / 4;
+  const kpiH = 26;
+
+  const riskLevel = analysis?.riskLevel || 'UNASSESSED';
+  const riskStyle =
+    riskLevel === 'CRITICAL'
+      ? t.critical
+      : riskLevel === 'HIGH'
+        ? t.high
+        : riskLevel === 'MEDIUM'
+          ? t.medium
+          : riskLevel === 'LOW'
+            ? t.ok
+            : { ink: t.ink, bg: t.surface, border: t.ruleStrong };
+
+  const coveragePct =
+    totalPaths > 0 ? Math.min(100, Math.round((scannedPaths / totalPaths) * 100)) : 0;
+
+  const kpiCards = [
+    {
+      label: 'RISK RATING',
+      value: riskLevel,
+      sub: analysis ? `${analysis.confidenceScore}% model confidence` : 'Awaiting assessment',
+      stripe: riskStyle.ink,
+      bg: riskStyle.bg,
+      border: riskStyle.border,
+      valColor: riskStyle.ink,
+    },
+    {
+      label: 'ADMIN ENDPOINTS',
+      value: `${foundPaths.length}`,
+      sub: `${validatedCount} baseline validated`,
+      stripe: t.accent,
+      bg: t.surface,
+      border: t.rule,
+      valColor: t.ink,
+    },
+    {
+      label: 'SENSITIVE FILES',
+      value: `${safeFiles.length}`,
+      sub:
+        criticalFilesCount + highFilesCount > 0
+          ? `${criticalFilesCount} critical, ${highFilesCount} high`
+          : 'No critical exposures',
+      stripe: criticalFilesCount > 0 ? t.critical.ink : highFilesCount > 0 ? t.high.ink : t.accent,
+      bg: t.surface,
+      border: t.rule,
+      valColor: t.ink,
+    },
+    {
+      label: 'PROBE COVERAGE',
+      value: `${coveragePct}%`,
+      sub: `${scannedPaths}/${totalPaths} paths · ${filteredCount} filtered`,
+      stripe: t.accent,
+      bg: t.surface,
+      border: t.rule,
+      valColor: t.ink,
+    },
+  ];
+
+  kpiCards.forEach((card, idx) => {
+    const x = MARGIN_X + idx * (kpiW + kpiGap);
+    doc.setFillColor(...card.bg);
+    doc.setDrawColor(...card.border);
+    doc.setLineWidth(0.25);
+    doc.roundedRect(x, cy, kpiW, kpiH, 1.2, 1.2, 'FD');
+
+    // Left structural bar inside KPI card (replaces circles/dots)
+    doc.setFillColor(...card.stripe);
+    doc.rect(x, cy, 1.2, kpiH, 'F');
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7);
+    doc.setTextColor(...t.muted);
+    doc.text(card.label, x + 4.2, cy + 6);
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(card.label === 'RISK RATING' ? 12.5 : 15);
+    doc.setTextColor(...card.valColor);
+    doc.text(card.value, x + 4.2, cy + 15);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7);
+    doc.setTextColor(...t.muted);
+    const subTrunc = doc.splitTextToSize(card.sub, kpiW - 6) as string[];
+    doc.text(subTrunc[0] || '', x + 4.2, cy + 21.5);
+  });
+
+  cy += kpiH + 12;
+
+  // Assessment Specification Grid
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.5);
+  doc.setTextColor(...t.ink);
+  doc.text('ASSESSMENT SPECIFICATION', MARGIN_X, cy);
+  cy += 3.5;
+
+  const specRows: Array<[string, string]> = [
+    ['Target Origin', domain || 'N/A'],
+    ['Report ID', buildReportId(domain || 'target', generatedAt)],
+    ['Generated At', generatedAt.toISOString().replace('T', ' ').slice(0, 19) + ' UTC'],
+    ['Scan Mode', formatScanMode(state.scanMode)],
+    ['Elapsed Time', formatDurationText(startTime, endTime)],
+    [
+      'Baseline Calibration',
+      baseline
+        ? `HTTP ${baseline.statusCode} · ${baseline.contentLength} B · ${baseline.isCustom404 ? 'Soft-404 Filter Active' : 'Standard 404'}`
+        : 'Not recorded',
+    ],
+    ['Engine Release', `AuthHunt v${VERSION}`],
+  ];
+
+  autoTable(doc, {
+    startY: cy,
+    margin: { left: MARGIN_X, right: MARGIN_X },
+    tableWidth: CONTENT_W,
+    body: specRows,
+    theme: 'plain',
+    styles: {
+      fontSize: 8.5,
+      cellPadding: { top: 2.6, right: 3, bottom: 2.6, left: 0 },
+      textColor: t.body,
+    },
+    columnStyles: {
+      0: { cellWidth: 46, fontStyle: 'bold', textColor: t.muted },
+      1: { cellWidth: CONTENT_W - 46, font: 'courier', textColor: t.ink },
+    },
+    didDrawCell: (data: CellHookData) => {
+      doc.setDrawColor(...t.rule);
+      doc.setLineWidth(0.2);
+      doc.line(
+        data.cell.x,
+        data.cell.y + data.cell.height,
+        data.cell.x + data.cell.width,
+        data.cell.y + data.cell.height
+      );
+    },
+  });
+
+  // Dynamic Table of Contents on Cover Page
+  const tocEntries: Array<{ num: string; title: string }> = [
+    { num: '01', title: 'Executive Summary & Risk Analysis' },
+    { num: '02', title: 'Scoring & Verification Methodology' },
+  ];
+  let nextIdx = 3;
+  const pushToc = (title: string) => {
+    tocEntries.push({ num: String(nextIdx).padStart(2, '0'), title });
+    nextIdx += 1;
+  };
+  if ((techFingerprint && techFingerprint.technologies.length > 0) || baseline) {
+    pushToc('Technology Stack & Baseline Calibration');
+  }
+  if (foundPaths.length > 0) pushToc(`Validated Admin Endpoints (${foundPaths.length})`);
+  if (safeFiles.length > 0) pushToc(`Exposed Sensitive Artifacts (${safeFiles.length})`);
+  if (recommendations.length > 0) pushToc(`Remediation Recommendations (${recommendations.length})`);
+  if (deepIntel) pushToc('Intelligence & Script Extraction Telemetry');
+
+  let tocY = (doc.lastAutoTable?.finalY ?? cy + 56) + 12;
+  if (tocY < 252) {
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8.5);
+    doc.setTextColor(...t.ink);
+    doc.text('INCLUDED SECTIONS', MARGIN_X, tocY);
+    tocY += 5;
+
+    const half = Math.ceil(tocEntries.length / 2);
+    const colW = (CONTENT_W - 8) / 2;
+    tocEntries.forEach((entry, idx) => {
+      const col = idx < half ? 0 : 1;
+      const row = idx < half ? idx : idx - half;
+      const x = MARGIN_X + col * (colW + 8);
+      const ey = tocY + row * 5.8;
+      if (ey > 272) return;
+
+      doc.setFont('courier', 'bold');
+      doc.setFontSize(8);
+      doc.setTextColor(...t.accent);
+      doc.text(entry.num, x, ey);
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(8.5);
+      doc.setTextColor(...t.body);
+      doc.text(entry.title, x + 7.5, ey);
+    });
+  }
+
+  // Cover footer
+  doc.setDrawColor(...t.rule);
+  doc.setLineWidth(0.25);
+  doc.line(MARGIN_X, 281, MARGIN_X + CONTENT_W, 281);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.5);
+  doc.setTextColor(...t.muted);
+  doc.text(`AuthHunt Security Engine v${VERSION}`, MARGIN_X, 286);
+  doc.text('CONFIDENTIAL — FOR AUTHORIZED RECIPIENTS ONLY', MARGIN_X + CONTENT_W, 286, {
+    align: 'right',
+  });
+
+  // =========================================================================
+  // SECTION 01: EXECUTIVE SUMMARY & ANALYSIS
+  // =========================================================================
+  doc.addPage();
+  y = TOP_Y;
+
+  drawSectionHeader(
+    '01',
+    'Executive Summary & Analysis',
+    `Assessment summary and technical interpretation for ${domain}`
+  );
+
+  if (analysis) {
+    drawSubheading('Risk Assessment');
+    drawWrappedProse(analysis.summary || 'No summary narrative generated for this run.');
+    y += 3;
+
+    drawSubheading('Technical Analysis');
+    drawWrappedProse(
+      analysis.technicalExplanation || 'No additional technical explanation recorded.'
+    );
+    y += 4;
+  } else {
+    drawWrappedProse('Automated analysis summary was unavailable at export time.');
+    y += 4;
+  }
+
+  // =========================================================================
+  // SECTION 02: SCORING & VERIFICATION METHODOLOGY
+  // =========================================================================
+  drawSectionHeader(
+    '02',
+    'Scoring & Verification Methodology',
+    'Multi-signal validation bands filtered against target HTTP soft-404 and structural baselines'
+  );
+
+  const legendRows = [
+    [
+      '90–100%',
+      'Verified',
+      'Multiple strong signals confirmed: password input fields, WWW-Authenticate challenges, or framework login signatures.',
+    ],
+    [
+      '70–89%',
+      'Likely',
+      'Substantial administrative indicators matched: login form DOM structure, authentication redirects, or admin keywords.',
+    ],
+    [
+      '40–69%',
+      'Possible',
+      'Moderate response divergence paired with partial signals; manual endpoint verification recommended.',
+    ],
+    [
+      '< 40%',
+      'Informational',
+      'Low signal strength; response diverged from baseline without conclusive authentication markers.',
+    ],
+  ];
+
+  const tierStripeColors: RGB[] = [t.ok.ink, t.medium.ink, t.high.ink, t.muted];
+
+  autoTable(doc, {
+    startY: y,
+    margin: { left: MARGIN_X, right: MARGIN_X, top: TOP_Y, bottom: 24 },
+    tableWidth: CONTENT_W,
+    head: [['Band', 'Classification', 'Verification Criteria']],
+    body: legendRows,
+    theme: 'grid',
+    styles: baseTableStyles,
+    headStyles: {
+      fillColor: t.surface,
+      textColor: t.ink,
+      fontStyle: 'bold',
+      fontSize: 8,
+      lineColor: t.ruleStrong,
+      lineWidth: 0.25,
+    },
+    columnStyles: {
+      0: { cellWidth: 24, font: 'courier', fontStyle: 'bold', textColor: t.ink },
+      1: { cellWidth: 32, fontStyle: 'bold' },
+      2: { cellWidth: CONTENT_W - 56 },
+    },
+    didParseCell: (data: CellHookData) => {
+      if (data.section === 'body' && data.column.index === 1) {
+        data.cell.styles.textColor = tierStripeColors[data.row.index] ?? t.body;
+      }
+    },
+    didDrawCell: (data: CellHookData) => {
+      if (data.section === 'body' && data.column.index === 0) {
+        const stripe = tierStripeColors[data.row.index] ?? t.muted;
+        doc.setFillColor(...stripe);
+        doc.rect(data.cell.x, data.cell.y, 1.1, data.cell.height, 'F');
+      }
+    },
+  });
+
+  y = (doc.lastAutoTable?.finalY ?? y) + 10;
+
+  let sectionCounter = 3;
+
+  // =========================================================================
+  // SECTION 03: TECHNOLOGY STACK & BASELINE CALIBRATION
+  // =========================================================================
+  if ((techFingerprint && techFingerprint.technologies.length > 0) || baseline) {
+    const secIdx = String(sectionCounter).padStart(2, '0');
+    sectionCounter += 1;
+
+    drawSectionHeader(
+      secIdx,
+      'Technology Stack & Baseline Calibration',
+      'Fingerprinted runtime stack and reference HTTP behavior used to eliminate false positives'
+    );
+
+    if (techFingerprint && techFingerprint.technologies.length > 0) {
+      const stackPairs: Array<[string, string]> = [
+        ['Web Server', techFingerprint.server || 'Not identified'],
+        ['Backend Runtime', techFingerprint.backend || 'Not identified'],
+        ['CMS Platform', techFingerprint.cms || 'None detected'],
+        ['Framework', techFingerprint.framework || 'None detected'],
+        ['Admin Interface', techFingerprint.adminFramework || 'None detected'],
+        ['Fingerprint Confidence', `${techFingerprint.confidence}% (${techFingerprint.technologies.length} components)`],
+      ];
+
+      autoTable(doc, {
+        startY: y,
+        margin: { left: MARGIN_X, right: MARGIN_X, top: TOP_Y, bottom: 24 },
+        tableWidth: CONTENT_W,
+        head: [['Technology Attribute', 'Detected Value']],
+        body: stackPairs,
+        theme: 'grid',
+        styles: baseTableStyles,
+        headStyles: {
+          fillColor: t.surface,
+          textColor: t.ink,
+          fontStyle: 'bold',
+          fontSize: 8,
+          lineColor: t.ruleStrong,
+        },
+        alternateRowStyles: { fillColor: t.surfaceAlt },
+        columnStyles: {
+          0: { cellWidth: 52, fontStyle: 'bold', textColor: t.muted },
+          1: { cellWidth: CONTENT_W - 52, font: 'courier', textColor: t.ink },
+        },
+      });
+      y = (doc.lastAutoTable?.finalY ?? y) + 7;
+
+      if (techFingerprint.detectedStack && techFingerprint.detectedStack.length > 0) {
+        autoTable(doc, {
+          startY: y,
+          margin: { left: MARGIN_X, right: MARGIN_X, top: TOP_Y, bottom: 24 },
+          tableWidth: CONTENT_W,
+          head: [['Detected Component', 'Confidence', 'Observed Evidence']],
+          body: techFingerprint.detectedStack.slice(0, 8).map((tech) => [
+            sanitizePdfText(tech.name),
+            `${tech.confidence}%`,
+            tech.evidence
+              .slice(0, 3)
+              .map((ev) => `${sanitizePdfText(ev.source)}: ${sanitizePdfText(ev.detail)}`)
+              .join('\n') || 'Signature match',
+          ]),
+          theme: 'grid',
+          styles: baseTableStyles,
+          headStyles: {
+            fillColor: t.surface,
+            textColor: t.ink,
+            fontStyle: 'bold',
+            fontSize: 8,
+            lineColor: t.ruleStrong,
+          },
+          alternateRowStyles: { fillColor: t.surfaceAlt },
+          columnStyles: {
+            0: { cellWidth: 44, fontStyle: 'bold', textColor: t.ink },
+            1: { cellWidth: 24, font: 'courier', textColor: t.accent, fontStyle: 'bold' },
+            2: { cellWidth: CONTENT_W - 68, font: 'courier', fontSize: 7.5 },
+          },
+        });
+        y = (doc.lastAutoTable?.finalY ?? y) + 8;
+      }
+    }
+
+    if (baseline) {
+      drawSubheading('HTTP Baseline Calibration', 34);
+      autoTable(doc, {
+        startY: y,
+        margin: { left: MARGIN_X, right: MARGIN_X, top: TOP_Y, bottom: 24 },
+        tableWidth: CONTENT_W,
+        body: [
+          ['Reference HTTP Status', `HTTP ${baseline.statusCode}`],
+          ['Reference Payload Size', `${baseline.contentLength} bytes`],
+          [
+            'Custom 404 Detection',
+            baseline.isCustom404 ? 'Enabled (soft-404 shells auto-filtered)' : 'Standard 404 response',
+          ],
+          ...(baseline.title
+            ? [['Reference Page Title', sanitizePdfText(baseline.title)] as [string, string]]
+            : []),
+        ],
+        theme: 'grid',
+        styles: baseTableStyles,
+        alternateRowStyles: { fillColor: t.surfaceAlt },
+        columnStyles: {
+          0: { cellWidth: 52, fontStyle: 'bold', textColor: t.muted },
+          1: { cellWidth: CONTENT_W - 52, font: 'courier', textColor: t.ink },
+        },
+      });
+      y = (doc.lastAutoTable?.finalY ?? y) + 10;
+    }
+  }
+
+  // =========================================================================
+  // SECTION 04: VALIDATED ADMIN ENDPOINTS
+  // =========================================================================
+  if (foundPaths.length > 0) {
+    const secIdx = String(sectionCounter).padStart(2, '0');
+    sectionCounter += 1;
+
+    if (y > 190) {
+      doc.addPage();
+      y = TOP_Y;
+    }
+
+    drawSectionHeader(
+      secIdx,
+      'Validated Administrative Endpoints',
+      `${foundPaths.length} endpoint${foundPaths.length === 1 ? '' : 's'} surfaced after baseline deduplication and signal scoring`
+    );
+
+    autoTable(doc, {
+      startY: y,
+      margin: { left: MARGIN_X, right: MARGIN_X, top: TOP_Y, bottom: 24 },
+      tableWidth: CONTENT_W,
+      showHead: 'everyPage',
+      head: [['Endpoint Path', 'Classification', 'Score', 'HTTP / Latency', 'Signals', 'Source']],
+      body: foundPaths.map((p) => [
+        sanitizePdfText(p.path),
+        formatClassification(p.finalClassification || p.statusBehavior),
+        `${p.confidenceScore || 0}%`,
+        `${p.finalStatusCode ?? p.statusCode} · ${p.responseTime}ms`,
+        [
+          p.hasLoginForm ? 'Login' : '',
+          p.hasPasswordField ? 'Password' : '',
+          p.hasCsrfToken ? 'CSRF' : '',
+          p.hasAuthHeader ? 'Auth' : '',
+        ]
+          .filter(Boolean)
+          .join(', ') || 'Divergence',
+        sanitizePdfText(p.source) || 'wordlist',
+      ]),
+      theme: 'grid',
+      styles: baseTableStyles,
+      headStyles: {
+        fillColor: t.accent,
+        textColor: t.white,
+        fontStyle: 'bold',
+        fontSize: 8,
+        lineColor: t.accent,
+        cellPadding: { top: 3.5, right: 3, bottom: 3.5, left: 3 },
+      },
+      alternateRowStyles: { fillColor: t.surfaceAlt },
+      columnStyles: {
+        0: { cellWidth: 48, font: 'courier', fontSize: 7.5, textColor: t.ink },
+        1: { cellWidth: 34 },
+        2: { cellWidth: 16, font: 'courier', halign: 'right' },
+        3: { cellWidth: 26, font: 'courier', fontSize: 7.5 },
+        4: { cellWidth: 32 },
+        5: { cellWidth: 18, font: 'courier', fontSize: 7.5, textColor: t.muted },
+      },
+      didParseCell: (data: CellHookData) => {
+        if (data.section === 'body' && data.column.index === 2) {
+          const confidence = parseInt(String(data.cell.raw ?? '0'), 10);
+          if (confidence >= 80) {
+            data.cell.styles.textColor = t.ok.ink;
+            data.cell.styles.fontStyle = 'bold';
+          } else if (confidence >= 50) {
+            data.cell.styles.textColor = t.high.ink;
+            data.cell.styles.fontStyle = 'bold';
+          } else {
+            data.cell.styles.textColor = t.muted;
+          }
+        }
+      },
+    });
+
+    y = (doc.lastAutoTable?.finalY ?? y) + 10;
+  }
+
+  // =========================================================================
+  // SECTION 05: SENSITIVE FILES DISCOVERED
+  // =========================================================================
+  if (safeFiles.length > 0) {
+    const secIdx = String(sectionCounter).padStart(2, '0');
+    sectionCounter += 1;
+
+    if (y > 190) {
+      doc.addPage();
+      y = TOP_Y;
+    }
+
+    drawSectionHeader(
+      secIdx,
+      'Exposed Sensitive Artifacts',
+      `${safeFiles.length} file${safeFiles.length === 1 ? '' : 's'} discovered (${criticalFilesCount} critical, ${highFilesCount} high severity)`
+    );
+
+    autoTable(doc, {
+      startY: y,
+      margin: { left: MARGIN_X, right: MARGIN_X, top: TOP_Y, bottom: 24 },
+      tableWidth: CONTENT_W,
+      showHead: 'everyPage',
+      head: [['Artifact Path', 'Severity', 'Category', 'Size', 'Validation Evidence']],
+      body: safeFiles.map((f) => [
+        sanitizePdfText(f.path),
+        f.severity.toUpperCase(),
+        sanitizePdfText(f.category),
+        f.contentLength >= 1024
+          ? `${(f.contentLength / 1024).toFixed(1)} KB`
+          : `${f.contentLength} B`,
+        sanitizePdfText(f.validationReason) || 'Content verified',
+      ]),
+      theme: 'grid',
+      styles: baseTableStyles,
+      headStyles: {
+        fillColor: t.ink,
+        textColor: t.white,
+        fontStyle: 'bold',
+        fontSize: 8,
+        lineColor: t.ink,
+        cellPadding: { top: 3.5, right: 3, bottom: 3.5, left: 3 },
+      },
+      alternateRowStyles: { fillColor: t.surfaceAlt },
+      columnStyles: {
+        0: { cellWidth: 48, font: 'courier', fontSize: 7.5, textColor: t.ink },
+        1: { cellWidth: 20, font: 'courier', fontStyle: 'bold', fontSize: 7.5 },
+        2: { cellWidth: 22 },
+        3: { cellWidth: 18, font: 'courier', halign: 'right', fontSize: 7.5 },
+        4: { cellWidth: CONTENT_W - 108 },
+      },
+      didParseCell: (data: CellHookData) => {
+        if (data.section === 'body' && data.column.index === 1) {
+          const sev = String(data.cell.raw ?? '').toLowerCase();
+          if (sev === 'critical') {
+            data.cell.styles.textColor = t.critical.ink;
+            data.cell.styles.fillColor = t.critical.bg;
+          } else if (sev === 'high') {
+            data.cell.styles.textColor = t.high.ink;
+            data.cell.styles.fillColor = t.high.bg;
+          } else if (sev === 'medium') {
+            data.cell.styles.textColor = t.medium.ink;
+            data.cell.styles.fillColor = t.medium.bg;
+          } else {
+            data.cell.styles.textColor = t.muted;
+          }
+        }
+      },
+    });
+
+    y = (doc.lastAutoTable?.finalY ?? y) + 10;
+  }
+
+  // =========================================================================
+  // SECTION 06: SECURITY RECOMMENDATIONS
+  // =========================================================================
+  if (recommendations.length > 0) {
+    const secIdx = String(sectionCounter).padStart(2, '0');
+    sectionCounter += 1;
+
+    if (y > 205) {
+      doc.addPage();
+      y = TOP_Y;
+    }
+
+    drawSectionHeader(
+      secIdx,
+      'Remediation Recommendations',
+      'Prioritized hardening steps grounded in confirmed findings and detected stack characteristics'
+    );
+
+    recommendations.forEach((rec, i) => {
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(9);
+      const recLines = doc.splitTextToSize(rec, CONTENT_W - 18) as string[];
+      const cardH = Math.max(13, 6 + recLines.length * 4.4);
+
+      ensureSpace(cardH + 4);
+
+      // Card container (architectural surface card + sharp index box, zero circles)
+      doc.setFillColor(...t.surface);
+      doc.setDrawColor(...t.rule);
+      doc.setLineWidth(0.25);
+      doc.roundedRect(MARGIN_X, y, CONTENT_W, cardH, 1.2, 1.2, 'FD');
+
+      const badgeSize = 8;
+      doc.setFillColor(...t.accentSoft);
+      doc.setDrawColor(...t.accentBorder);
+      doc.roundedRect(MARGIN_X + 3.5, y + 2.8, badgeSize, 6.2, 0.8, 0.8, 'FD');
+
+      doc.setFont('courier', 'bold');
+      doc.setFontSize(8);
+      doc.setTextColor(...t.accent);
+      doc.text(String(i + 1).padStart(2, '0'), MARGIN_X + 3.5 + badgeSize / 2, y + 7, {
+        align: 'center',
+      });
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(9);
+      doc.setTextColor(...t.body);
+      doc.text(recLines, MARGIN_X + 15, y + 6.4);
+
+      y += cardH + 3.5;
+    });
+
+    y += 5;
+  }
+
+  // =========================================================================
+  // SECTION 07: DEEP INTELLIGENCE TELEMETRY
+  // =========================================================================
+  if (deepIntel) {
+    const secIdx = String(sectionCounter).padStart(2, '0');
+    if (y > 205) {
+      doc.addPage();
+      y = TOP_Y;
+    }
+
+    drawSectionHeader(
+      secIdx,
+      'Intelligence & Extraction Telemetry',
+      'Endpoints, API routes, and artifact hints extracted from JavaScript bundles and crawl discovery'
+    );
+
+    autoTable(doc, {
+      startY: y,
+      margin: { left: MARGIN_X, right: MARGIN_X, top: TOP_Y, bottom: 24 },
+      tableWidth: CONTENT_W,
+      head: [['Extraction Metric', 'Observed Count']],
+      body: [
+        ['JavaScript Files Parsed', deepIntel.stats.jsFilesParsed.toString()],
+        ['Endpoints Extracted', deepIntel.stats.endpointsExtracted.toString()],
+        ['API Routes Discovered', deepIntel.stats.apiRoutesFound.toString()],
+        ['Backup / Config Variants Generated', deepIntel.stats.backupVariantsGenerated.toString()],
+        ['Total Intelligence Candidate Paths', deepIntel.totalIntelPaths.toString()],
+      ],
+      theme: 'grid',
+      styles: baseTableStyles,
+      headStyles: {
+        fillColor: t.surface,
+        textColor: t.ink,
+        fontStyle: 'bold',
+        fontSize: 8,
+        lineColor: t.ruleStrong,
+      },
+      alternateRowStyles: { fillColor: t.surfaceAlt },
+      columnStyles: {
+        0: { cellWidth: CONTENT_W - 40, fontStyle: 'bold', textColor: t.body },
+        1: { cellWidth: 40, font: 'courier', fontStyle: 'bold', halign: 'right', textColor: t.accent },
+      },
+    });
+  }
+
+  // =========================================================================
+  // RUNNING HEADER & FOOTER STAMP (Pages 2..N)
+  // =========================================================================
+  const pageCount = doc.getNumberOfPages();
+  for (let i = 2; i <= pageCount; i++) {
+    doc.setPage(i);
+
+    // Top running header
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.5);
+    doc.setTextColor(...t.muted);
+    doc.text('AUTHHUNT  ·  SECURITY ASSESSMENT', MARGIN_X, 13);
+
+    doc.setFont('courier', 'normal');
+    doc.setFontSize(7.5);
+    doc.setTextColor(...t.muted);
+    doc.text(domain || 'Target Origin', MARGIN_X + CONTENT_W, 13, { align: 'right' });
+
+    doc.setDrawColor(...t.rule);
+    doc.setLineWidth(0.25);
+    doc.line(MARGIN_X, 16.5, MARGIN_X + CONTENT_W, 16.5);
+
+    // Bottom running footer
+    doc.setDrawColor(...t.rule);
+    doc.setLineWidth(0.25);
+    doc.line(MARGIN_X, 281, MARGIN_X + CONTENT_W, 281);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.5);
+    doc.setTextColor(...t.muted);
+    doc.text(`Confidential  ·  AuthHunt v${VERSION}`, MARGIN_X, 286);
+
+    doc.setFont('courier', 'normal');
+    doc.text(`Page ${i} of ${pageCount}`, MARGIN_X + CONTENT_W, 286, { align: 'right' });
+  }
+
+  const filename = `authhunt-${(domain || 'report').replace(/[^a-z0-9]/gi, '-')}-${generatedAt.toISOString().split('T')[0]}.pdf`;
+  if (!options?.skipSave) {
+    doc.save(filename);
+  }
+  return doc;
 }
 
 export function generateJSONReport(state: ScanState): void {
-  const { domain, foundPaths, analysis, startTime, endTime, scannedPaths, totalPaths, validatedCount, filteredCount, baseline, techFingerprint, sensitiveFiles, deepIntel } = state;
+  const {
+    domain,
+    foundPaths,
+    analysis,
+    startTime,
+    endTime,
+    scannedPaths,
+    totalPaths,
+    validatedCount,
+    filteredCount,
+    baseline,
+    techFingerprint,
+    sensitiveFiles,
+    deepIntel,
+  } = state;
 
   const reportData = {
     metadata: {
       generatedAt: new Date().toISOString(),
       tool: 'AuthHunt',
-      version: '4.0',
+      version: VERSION,
       domain,
       scanMode: state.scanMode,
-      scanDuration: startTime && endTime
-        ? Math.round((endTime.getTime() - startTime.getTime()) / 1000)
-        : 0,
+      scanDuration:
+        startTime && endTime ? Math.round((endTime.getTime() - startTime.getTime()) / 1000) : 0,
       pathsTested: scannedPaths,
       totalPaths,
       validatedCount,
       filteredCount,
     },
-    riskAssessment: analysis ? {
-      riskLevel: analysis.riskLevel,
-      confidenceScore: analysis.confidenceScore,
-      summary: analysis.summary,
-      technicalExplanation: analysis.technicalExplanation,
-    } : null,
-    techFingerprint: techFingerprint ? {
-      server: techFingerprint.server,
-      backend: techFingerprint.backend,
-      cms: techFingerprint.cms,
-      framework: techFingerprint.framework,
-      adminFramework: techFingerprint.adminFramework,
-      technologies: techFingerprint.technologies,
-      confidence: techFingerprint.confidence,
-      detectedStack: techFingerprint.detectedStack,
-    } : null,
-    baseline: baseline ? {
-      statusCode: baseline.statusCode,
-      contentLength: baseline.contentLength,
-      isCustom404: baseline.isCustom404,
-      title: baseline.title,
-    } : null,
-    deepIntelligence: deepIntel ? {
-      jsFilesParsed: deepIntel.stats.jsFilesParsed,
-      endpointsExtracted: deepIntel.stats.endpointsExtracted,
-      apiRoutesFound: deepIntel.stats.apiRoutesFound,
-      backupVariantsGenerated: deepIntel.stats.backupVariantsGenerated,
-      totalIntelPaths: deepIntel.totalIntelPaths,
-    } : null,
-    adminPaths: foundPaths.map(p => ({
+    riskAssessment: analysis
+      ? {
+          riskLevel: analysis.riskLevel,
+          confidenceScore: analysis.confidenceScore,
+          summary: analysis.summary,
+          technicalExplanation: analysis.technicalExplanation,
+        }
+      : null,
+    techFingerprint: techFingerprint
+      ? {
+          server: techFingerprint.server,
+          backend: techFingerprint.backend,
+          cms: techFingerprint.cms,
+          framework: techFingerprint.framework,
+          adminFramework: techFingerprint.adminFramework,
+          technologies: techFingerprint.technologies,
+          confidence: techFingerprint.confidence,
+          detectedStack: techFingerprint.detectedStack,
+        }
+      : null,
+    baseline: baseline
+      ? {
+          statusCode: baseline.statusCode,
+          contentLength: baseline.contentLength,
+          isCustom404: baseline.isCustom404,
+          title: baseline.title,
+        }
+      : null,
+    deepIntelligence: deepIntel
+      ? {
+          jsFilesParsed: deepIntel.stats.jsFilesParsed,
+          endpointsExtracted: deepIntel.stats.endpointsExtracted,
+          apiRoutesFound: deepIntel.stats.apiRoutesFound,
+          backupVariantsGenerated: deepIntel.stats.backupVariantsGenerated,
+          totalIntelPaths: deepIntel.totalIntelPaths,
+        }
+      : null,
+    adminPaths: foundPaths.map((p) => ({
       path: p.path,
       url: p.url,
       statusCode: p.statusCode,
@@ -641,18 +1122,20 @@ export function generateJSONReport(state: ScanState): void {
       wafDetected: p.wafDetected,
       wafType: p.wafType,
     })),
-    sensitiveFiles: sensitiveFiles ? sensitiveFiles.map(f => ({
-      path: f.path,
-      url: f.url,
-      severity: f.severity,
-      category: f.category,
-      statusCode: f.statusCode,
-      contentLength: f.contentLength,
-      mimeType: f.mimeType,
-      validationReason: f.validationReason,
-      validationSteps: f.validationSteps,
-      entropy: f.entropy,
-    })) : [],
+    sensitiveFiles: sensitiveFiles
+      ? sensitiveFiles.map((f) => ({
+          path: f.path,
+          url: f.url,
+          severity: f.severity,
+          category: f.category,
+          statusCode: f.statusCode,
+          contentLength: f.contentLength,
+          mimeType: f.mimeType,
+          validationReason: f.validationReason,
+          validationSteps: f.validationSteps,
+          entropy: f.entropy,
+        }))
+      : [],
     securityRecommendations: analysis?.securityRecommendations || [],
   };
 
@@ -660,7 +1143,7 @@ export function generateJSONReport(state: ScanState): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `authhunt-${domain.replace(/[^a-z0-9]/gi, '-')}-${new Date().toISOString().split('T')[0]}.json`;
+  a.download = `authhunt-${(domain || 'report').replace(/[^a-z0-9]/gi, '-')}-${new Date().toISOString().split('T')[0]}.json`;
   a.click();
   URL.revokeObjectURL(url);
 }
