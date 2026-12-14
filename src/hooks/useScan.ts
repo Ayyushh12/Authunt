@@ -36,6 +36,12 @@ function parseWordlistContent(content: string): string[] {
     .map(path => path.startsWith('/') ? path : `/${path}`);
 }
 
+// The terminal renders only the last 500 lines, but state used to retain every
+// log forever. A file scan emits one line per probed path (often ~900), so
+// repeated scans would grow the array and copy it on every append. Keep a
+// bounded window that is comfortably larger than what the terminal shows.
+const MAX_RETAINED_LOGS = 2000;
+
 const initialState: ScanState = {
   status: 'idle',
   domain: '',
@@ -136,7 +142,13 @@ export function useScan() {
       confidence,
       redirectChain,
     };
-    setState(prev => ({ ...prev, logs: [...prev.logs, log] }));
+    setState(prev => {
+      const next = [...prev.logs, log];
+      return {
+        ...prev,
+        logs: next.length > MAX_RETAINED_LOGS ? next.slice(-MAX_RETAINED_LOGS) : next,
+      };
+    });
   }, []);
 
   const setCustomWordlistPaths = useCallback((paths: string[]) => {
