@@ -28,6 +28,7 @@ Nothing here is imported by the app at runtime.
 | Sensitive-file scan wiring (both/files) | `12299d0` | `9535116` |
 | Live file-scan probe stream (terminal) | `01a2dfe` | `c349c27` |
 | Scheme-less host-prefixed wordlist paths | `c349c27` | `fde767b` |
+| Bounded terminal logs + committed live harness | `9c78822` | `1c41089` |
 
 ## Baseline (403 bypasser & login intruder)
 
@@ -737,6 +738,42 @@ git revert --no-edit c349c27 fde767b
 (The earlier file-scan wiring remains in place; only the live telemetry,
 priority ranking and summary are removed.)
 
+## Bounded terminal logs + committed live harness
+
+| Item | Value |
+| --- | --- |
+| Baseline commit | `9c78822` — *docs(backup): record the host-prefixed wordlist fix* |
+| Improvement commit | `1c41089` — *perf(scan): bound retained terminal logs* |
+| Verification | `scripts/e2e-live-file-scan.mjs` (21 live checks), `scripts/e2e-scan-accuracy.ts` (58 checks) |
+| Frontend | `src/hooks/useScan.ts` |
+
+What this change set adds:
+
+- **Bounded log retention.** `addLog` used to append forever and copy the
+  whole array on every call. A file scan emits one line per probed path
+  (~900), so repeated scans in a long session grew memory without limit.
+  State now retains the newest 2,000 lines (the terminal still renders the
+  newest 500), which keeps the live view smooth over many runs.
+- **Committed live end-to-end harness.** The manual HTTP/SSE script moved
+  from `.tmp/` to `scripts/e2e-live-file-scan.mjs`. It boots the real Express
+  server, serves a soft-404 SPA origin plus an apex redirect, and asserts:
+  one probe event per scanned path, a verdict summary that totals the scan,
+  events arriving while the scan is still running, soft-404 shells rejected
+  with a reason, a canonical apex origin followed, and files-only custom
+  paths (relative, full URL) detected through the canonical origin. It is
+  not part of the default offline suite because it binds ports and spawns a
+  child server; ports are overridable with `SCAN_LIVE_API_PORT`,
+  `SCAN_LIVE_ORIGIN_PORT`, `SCAN_LIVE_APEX_PORT`.
+
+To revert **only** this change after it has been committed:
+
+```powershell
+git revert --no-edit 1c41089
+```
+
+(The probe stream and file-scan wiring remain in place; only the log cap and
+the committed live harness are removed.)
+
 To revert everything to the original v4.1 baseline (destructive):
 
 ```powershell
@@ -877,6 +914,10 @@ $env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-advanced-engine
 
 # AI layer: schemas, reasoning, cascade, breaker, cache, sanitizers, grounding (84 checks)
 $env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; npx tsx scripts/e2e-ai.ts
+
+# Live end-to-end: real Express server + real HTTP origins + SSE (21 checks)
+# Not part of the offline suite (binds ports and spawns a child server).
+$env:TEMP="<repo>\.tmp"; $env:TMP=$env:TEMP; node scripts/e2e-live-file-scan.mjs
 ```
 
 The AI harness points the provider base URLs at local mock servers and blanks
