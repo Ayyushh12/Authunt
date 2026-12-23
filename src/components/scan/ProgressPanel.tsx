@@ -33,9 +33,9 @@ const PHASE_LABELS: Record<ScanState['status'], string> = {
   baseline: 'Establishing baseline',
   generating: 'Generating wordlist',
   scanning: 'Scanning endpoints',
-  intel: 'Deep intelligence mining',
+  intel: 'Crawling scripts and routes',
   sensitive: 'Discovering sensitive files',
-  analyzing: 'Analyzing findings',
+  analyzing: 'Summarizing findings',
   complete: 'Complete',
   error: 'Error',
 };
@@ -57,7 +57,7 @@ export function ProgressPanel({ state }: ProgressPanelProps) {
     { id: 'baseline', label: 'Phase 2 · Baseline calibration', icon: PulseSquare20Regular },
     { id: 'generating', label: 'Phase 3 · Adaptive wordlist', icon: DocumentBulletList20Regular },
     { id: 'scanning', label: 'Phase 4 · Endpoint scan', icon: GlobeSearch20Regular },
-    { id: 'intel', label: 'Phase 5 · Intelligence mining', icon: ArrowRouting20Regular },
+    { id: 'intel', label: 'Phase 5 · Route & JS crawl', icon: ArrowRouting20Regular },
     { id: 'sensitive', label: 'Phase 6 · Sensitive files', icon: DocumentLock20Regular },
     { id: 'analyzing', label: 'Phase 7 · Security analysis', icon: ShieldTask20Regular },
   ];

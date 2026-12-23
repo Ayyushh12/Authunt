@@ -197,16 +197,13 @@ export function useScan() {
       scanMode,
     }));
 
-    addLog(`╔══════════════════════════════════════════════════════════╗`, 'info');
-    addLog(`║  AuthHunt v4.0 — Enterprise Security Intelligence      ║`, 'info');
-    addLog(`║  Multi-Step Validation Pipeline                         ║`, 'info');
-    addLog(`╚══════════════════════════════════════════════════════════╝`, 'info');
+    addLog(`AuthHunt v4.1 — Access Discovery & Validation`, 'info');
     addLog(``, 'info');
     addLog(`[TARGET] ${normalizedDomain}`, 'info');
     addLog(`[MODE] ${modeLabels[scanMode]}`, 'info');
     const pipelineLabel = scanMode === 'files'
-      ? '[PIPELINE] Fingerprint → Baseline → File Discovery → Analyze'
-      : '[PIPELINE] Fingerprint → Baseline → Wordlist → Scan → Intel → Analyze';
+      ? '[PIPELINE] Fingerprint → Baseline → File Discovery → Summary'
+      : '[PIPELINE] Fingerprint → Baseline → Wordlist → Scan → Crawl → Assess';
     addLog(pipelineLabel, 'info');
     addLog(``, 'info');
 
@@ -289,9 +286,9 @@ export function useScan() {
 
       if (scanMode === 'admin' || scanMode === 'both') {
         setState(prev => ({ ...prev, status: 'generating' }));
-        addLog('[PHASE 3] Adaptive Wordlist Generation', 'info');
+        addLog('[PHASE 3] Stack-Adaptive Wordlist Synthesis', 'info');
         addLog('─'.repeat(56), 'info');
-        addLog('[AI] Generating contextual paths — no artificial limits', 'intel');
+        addLog('[WORDLIST] Synthesizing stack-specific paths...', 'intel');
 
         const { data: wordlistData, error: wordlistError } = await localApi.invoke('generate-wordlist', {
           body: {
@@ -333,9 +330,9 @@ export function useScan() {
         addLog(`[RESULT] ${wordlist.totalPaths} unique paths generated`, 'success');
         addLog(`[RESULT] ${tierInfo}`, 'result');
         if (wordlist.detectedTechnologies?.length) {
-          addLog(`[AI] Tech-based expansion: ${wordlist.detectedTechnologies.join(', ')}`, 'intel');
+          addLog(`[WORDLIST] Stack expansion: ${wordlist.detectedTechnologies.join(', ')}`, 'intel');
         }
-        addLog(`[AI] Stop condition: ${wordlist.stopCondition || 'entropy-exhaustion'}`, 'intel');
+        addLog(`[WORDLIST] Stop condition: ${wordlist.stopCondition || 'entropy-exhaustion'}`, 'intel');
 
         aiPaths = [
           ...wordlist.highProbability,
@@ -371,9 +368,9 @@ export function useScan() {
         addLog('─'.repeat(56), 'info');
         addLog('[PIPELINE] Request → Redirect → Baseline → WAF → Content → Classify', 'analysis');
 
-        // Scan AI-generated paths
+        // Scan synthesized candidate paths
         if (aiPaths.length > 0) {
-          addLog(`[REQUEST] Scanning ${aiPaths.length} AI-generated paths...`, 'request');
+          addLog(`[REQUEST] Probing ${aiPaths.length} synthesized candidate paths...`, 'request');
 
           for (let i = 0; i < aiPaths.length; i += batchSize) {
             if (isAbortedRef.current) break;
@@ -505,12 +502,12 @@ export function useScan() {
         addLog('', 'info');
         setState(prev => ({ ...prev, status: 'intel', progress: scanMode === 'files' ? 32 : 55 }));
         const intelPhaseLabel = scanMode === 'files'
-          ? '[PHASE 3] Deep Intelligence Mining'
-          : '[PHASE 5] Deep Intelligence Mining';
+          ? '[PHASE 3] Script & Route Crawl'
+          : '[PHASE 5] Script & Route Crawl';
         addLog(intelPhaseLabel, 'intel');
         addLog('─'.repeat(56), 'info');
-        addLog('[CRAWL] robots.txt, sitemap.xml, security.txt, same-origin links...', 'intel');
-        addLog('[JS] Parsing JavaScript files for hidden endpoints...', 'js');
+        addLog('[CRAWL] Parsing robots.txt, sitemap.xml, security.txt, and internal links...', 'intel');
+        addLog('[JS] Scanning client scripts for referenced routes...', 'js');
         addLog('[RECURSIVE] Analyzing validated paths for expansion...', 'recursive');
 
         try {
@@ -529,7 +526,7 @@ export function useScan() {
             setState(prev => ({ ...prev, deepIntel }));
 
             addLog(`[JS] ${intelData.stats.jsFilesParsed} scripts parsed`, 'js');
-            addLog(`[AI] ${intelData.stats.endpointsExtracted} endpoints extracted`, 'intel');
+            addLog(`[CRAWL] ${intelData.stats.endpointsExtracted} endpoints extracted from bundles`, 'intel');
             addLog(`[CRAWL] ${intelData.stats.pagesCrawled ?? 0} pages crawled, ${intelData.stats.discoveredPaths ?? 0} real paths discovered`, 'intel');
             addLog(`[RECURSIVE] ${intelData.recursiveExpansions?.length || 0} expansion paths`, 'recursive');
             addLog(`[FILES] ${intelData.stats.backupVariantsGenerated} backup/config variants`, 'sensitive');
@@ -546,7 +543,7 @@ export function useScan() {
             ])].slice(0, 150);
 
             if (intelPaths.length > 0 && !isAbortedRef.current && (scanMode === 'admin' || scanMode === 'both')) {
-              addLog(`[REQUEST] Scanning ${intelPaths.length} intelligence-extracted paths...`, 'request');
+              addLog(`[REQUEST] Probing ${intelPaths.length} crawled/extracted paths...`, 'request');
 
               for (let i = 0; i < intelPaths.length; i += batchSize) {
                 if (isAbortedRef.current) break;
@@ -583,10 +580,10 @@ export function useScan() {
               }
             }
 
-            addLog(`[RESULT] Intel: ${intelPathsScanned} paths scanned, ${foundPaths.filter(p => p.source === 'intel').length} validated`, 'success');
+            addLog(`[RESULT] Crawl: ${intelPathsScanned} paths probed, ${foundPaths.filter(p => p.source === 'intel').length} validated`, 'success');
           }
         } catch (intelError) {
-          addLog(`[WARNING] Deep intelligence skipped: ${intelError instanceof Error ? intelError.message : 'Unknown error'}`, 'warning');
+          addLog(`[WARNING] Route crawl skipped: ${intelError instanceof Error ? intelError.message : 'Unknown error'}`, 'warning');
         }
       }
 
@@ -890,7 +887,7 @@ export function useScan() {
         };
       } else {
         // Admin or Both mode: call AI for full analysis
-        const analysisPhaseLabel = '[PHASE 7] AI Security Analysis';
+        const analysisPhaseLabel = '[PHASE 7] Risk Assessment & Summary';
         setState(prev => ({ ...prev, status: 'analyzing', progress: 90 }));
         addLog(analysisPhaseLabel, 'info');
         addLog('─'.repeat(56), 'info');

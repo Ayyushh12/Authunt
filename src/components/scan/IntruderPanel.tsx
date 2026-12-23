@@ -19,6 +19,8 @@ import {
   Apps16Filled,
   PersonKey16Regular,
   PersonKey16Filled,
+  PeopleTeam16Regular,
+  PeopleTeam16Filled,
   KeyMultiple20Regular,
   KeyMultiple20Filled,
   Password16Regular,
@@ -196,8 +198,8 @@ const ATTACK_MODES: {
   {
     id: 'spray',
     label: 'Password Spray',
-    icon: PersonKey16Regular,
-    activeIcon: PersonKey16Filled,
+    icon: PeopleTeam16Regular,
+    activeIcon: PeopleTeam16Filled,
     desc: 'One password across many users',
   },
 ];

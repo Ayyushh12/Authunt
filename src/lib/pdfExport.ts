@@ -484,7 +484,7 @@ export function generatePDFReport(
   if (foundPaths.length > 0) pushToc(`Validated Admin Endpoints (${foundPaths.length})`);
   if (safeFiles.length > 0) pushToc(`Exposed Sensitive Artifacts (${safeFiles.length})`);
   if (recommendations.length > 0) pushToc(`Remediation Recommendations (${recommendations.length})`);
-  if (deepIntel) pushToc('Intelligence & Script Extraction Telemetry');
+  if (deepIntel) pushToc('Script & Crawl Telemetry');
 
   let tocY = (doc.lastAutoTable?.finalY ?? cy + 56) + 12;
   if (tocY < 252) {
@@ -953,8 +953,8 @@ export function generatePDFReport(
 
     drawSectionHeader(
       secIdx,
-      'Intelligence & Extraction Telemetry',
-      'Endpoints, API routes, and artifact hints extracted from JavaScript bundles and crawl discovery'
+      'Script & Crawl Telemetry',
+      'Endpoints, API routes, and artifact candidates extracted from JavaScript bundles and crawl discovery'
     );
 
     autoTable(doc, {
@@ -967,7 +967,7 @@ export function generatePDFReport(
         ['Endpoints Extracted', deepIntel.stats.endpointsExtracted.toString()],
         ['API Routes Discovered', deepIntel.stats.apiRoutesFound.toString()],
         ['Backup / Config Variants Generated', deepIntel.stats.backupVariantsGenerated.toString()],
-        ['Total Intelligence Candidate Paths', deepIntel.totalIntelPaths.toString()],
+        ['Total Crawled Candidate Paths', deepIntel.totalIntelPaths.toString()],
       ],
       theme: 'grid',
       styles: baseTableStyles,

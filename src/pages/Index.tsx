@@ -142,21 +142,21 @@ const Index = () => {
         },
       });
       if (error || !data?.probes) {
-        toast.error('AI provider test failed', { description: 'The backend did not return a probe result.' });
+        toast.error('Provider test failed', { description: 'The backend did not return a probe result.' });
         return;
       }
       setAiProbes(data.probes);
       const working = data.probes.filter((probe: { ok: boolean }) => probe.ok).length;
       if (working > 0) {
-        toast.success(`${working} AI provider${working === 1 ? '' : 's'} reachable`);
+        toast.success(`${working} model provider${working === 1 ? '' : 's'} reachable`);
       } else {
-        toast.error('No AI provider is reachable', {
+        toast.error('No model provider reachable', {
           description: 'Check the key and model, or leave the fields empty to use server keys.',
         });
       }
     } catch (probeError: unknown) {
       const message = probeError instanceof Error ? probeError.message : 'Unknown error';
-      toast.error(`AI provider test failed: ${message}`);
+      toast.error(`Provider test failed: ${message}`);
     } finally {
       setTestingAi(false);
     }
@@ -380,9 +380,9 @@ const Index = () => {
             <h2 className="text-[14px] font-semibold text-foreground">Active sources</h2>
             <div className="space-y-1.5">
               {[
-                { label: 'AI generated', value: 'Dynamic', tone: 'text-[var(--accent-text)]' },
+                { label: 'Model synthesis', value: 'Stack-adaptive', tone: 'text-[var(--accent-text)]' },
                 { label: 'Tech-adaptive', value: 'Based on fingerprint', tone: 'text-foreground' },
-                { label: 'Deep intelligence', value: 'JS parsing and crawl', tone: 'text-foreground' },
+                { label: 'Script & route crawl', value: 'JS parsing and links', tone: 'text-foreground' },
                 { label: 'Static wordlist', value: '~100 paths', tone: 'text-muted-foreground' },
               ].map((src) => (
                 <div
@@ -657,9 +657,9 @@ const Index = () => {
           </div>
         </section>
 
-        {/* AI Providers Group */}
+        {/* Model Providers Group */}
         <section className="space-y-1.5">
-          <h2 className="text-[13.5px] font-semibold text-foreground px-0.5 pb-1">AI providers</h2>
+          <h2 className="text-[13.5px] font-semibold text-foreground px-0.5 pb-1">Model providers</h2>
           <div className="space-y-1.5">
             {[
               {

@@ -1,7 +1,9 @@
 {
-  "name": "vite_react_shadcn_ts",
+  "name": "authhunt",
   "private": true,
-  "version": "0.0.0",
+  "version": "4.1.0",
+  "description": "Web access discovery, 403 bypass verification, credential auditing, and baseline-calibrated security reconnaissance workbench",
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "concurrently \"vite\" \"npm run api\"",

@@ -118,7 +118,7 @@ export function AnalysisCard({ analysis, isLoading, onExportPDF }: AnalysisCardP
                   : analysis.ai.reason || 'Deterministic evidence rules were used.'
               }
             >
-              {analysis.ai.assisted ? 'AI-assisted' : 'Evidence-only'}
+              {analysis.ai.assisted ? 'Model-assisted' : 'Evidence-only'}
             </span>
           )}
         </div>

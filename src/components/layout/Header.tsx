@@ -37,9 +37,9 @@ const statusConfig: Record<
   baseline: { label: 'Establishing baseline', active: true, tone: 'active', phase: '2/7' },
   generating: { label: 'Generating paths', active: true, tone: 'active', phase: '3/7' },
   scanning: { label: 'Active scan', active: true, tone: 'active', phase: '4/7' },
-  intel: { label: 'Deep intelligence', active: true, tone: 'active', phase: '5/7' },
+  intel: { label: 'Script & route crawl', active: true, tone: 'active', phase: '5/7' },
   sensitive: { label: 'File discovery', active: true, tone: 'active', phase: '6/7' },
-  analyzing: { label: 'Analyzing results', active: true, tone: 'active', phase: '7/7' },
+  analyzing: { label: 'Risk assessment', active: true, tone: 'active', phase: '7/7' },
   complete: { label: 'Scan complete', tone: 'success', phase: 'Done' },
   error: { label: 'Scan error', tone: 'error', phase: 'Error' },
 };

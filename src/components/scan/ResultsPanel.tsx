@@ -40,13 +40,13 @@ interface ResultsPanelProps {
 function getSourceDisplay(source?: 'ai' | 'wordlist' | 'tech' | 'intel') {
   switch (source) {
     case 'intel':
-      return { icon: <ArrowRouting20Regular className="w-3.5 h-3.5" />, label: 'Intel' };
+      return { icon: <ArrowRouting20Regular className="w-3.5 h-3.5" />, label: 'Crawl' };
     case 'wordlist':
       return { icon: <DocumentBulletList16Regular className="w-3.5 h-3.5" />, label: 'Wordlist' };
     case 'tech':
       return { icon: <WindowDevTools16Regular className="w-3.5 h-3.5" />, label: 'Tech' };
     default:
-      return { icon: <Bot16Regular className="w-3.5 h-3.5" />, label: 'AI' };
+      return { icon: <Bot16Regular className="w-3.5 h-3.5" />, label: 'Synthesis' };
   }
 }
 

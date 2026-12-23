@@ -44,17 +44,18 @@ async function testPhase(name, url, body, timeoutMs = 60000) {
             : JSON.parse(text);
 
         const elapsed = ((Date.now() - start) / 1000).toFixed(1);
-        console.log(`[${name}] ✅ Status: ${res.status} | Time: ${elapsed}s`);
+        console.log(`[${name}] PASS Status: ${res.status} | Time: ${elapsed}s`);
         return data;
     } catch (e) {
         const elapsed = ((Date.now() - start) / 1000).toFixed(1);
-        console.log(`[${name}] ❌ FAILED after ${elapsed}s: ${e.message}`);
+        console.log(`[${name}] FAIL after ${elapsed}s: ${e.message}`);
         return null;
     }
 }
 
 async function run() {
-    const BASE = 'http://localhost:3000/functions/v1';
+    const PORT = process.env.API_PORT || 5000;
+const BASE = `http://localhost:${PORT}/functions/v1`;
 
     // Test 1: 403 Bypasser
     const bypassData = await testPhase('403-BYPASS', `${BASE}/bypass-403`, {

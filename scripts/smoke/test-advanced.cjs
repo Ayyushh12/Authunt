@@ -1,5 +1,6 @@
-// Test all 12 advanced engine modules
-const modules = ['waf', 'fuzzer', '403-engine', 'csrf', 'nessus', 'timestamp', 'cookie', 'cms', 'rate-limit', 'captcha', 'jwt', 'logger'];
+// Test all 13 advanced engine modules
+const PORT = process.env.API_PORT || 5000;
+const modules = ['waf', 'fuzzer', '403-engine', 'csrf', 'nessus', 'timestamp', 'cookie', 'cms', 'rate-limit', 'captcha', 'jwt', 'logger', 'injection'];
 const target = 'https://example.com';
 
 async function testModule(featureId) {
@@ -8,7 +9,7 @@ async function testModule(featureId) {
     console.log(`${'═'.repeat(60)}`);
     const start = Date.now();
     try {
-        const res = await fetch('http://localhost:3000/functions/v1/advanced-engine', {
+        const res = await fetch(`http://localhost:${PORT}/functions/v1/advanced-engine`, {
             method: 'POST',
             body: JSON.stringify({ featureId, targetUrl: target }),
             headers: { 'Content-Type': 'application/json' }

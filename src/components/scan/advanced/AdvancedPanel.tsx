@@ -44,7 +44,7 @@ const advancedFeatures: FeatureInfo[] = [
     budget: '≤48s',
     evidence:
       'Only paths with a content proof are reported. Static assets, standard metadata and soft-404 / SPA shells are filtered against a baseline. A hidden parameter must differ from two random-parameter controls, so query-echo pages are not reported.',
-    note: 'The AI hint only seeds candidate paths; deterministic rules and content validation still decide what counts.',
+    note: 'The optional hint only seeds candidate paths; deterministic rules and content validation still decide what counts.',
   },
   {
     id: '403-engine',

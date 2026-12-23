@@ -96,7 +96,7 @@ export function ReportExport({ state }: ReportExportProps) {
       {!canExport && (
         <div className="flex items-center gap-2 px-3 py-2 rounded-md win-subsurface text-[12px] text-muted-foreground">
           <Info16Regular className="w-4 h-4 shrink-0 text-[var(--accent-text)]" />
-          <span>Complete a scan with discovered endpoints or files to unlock exports.</span>
+          <span>Run a scan with discovered endpoints or files before exporting.</span>
         </div>
       )}
     </section>

@@ -11,18 +11,19 @@ async function testPhase(name, url, body, timeoutMs = 60000) {
         });
         const data = await res.json();
         const elapsed = ((Date.now() - start) / 1000).toFixed(1);
-        console.log(`[${name}] ✅ Status: ${res.status} | Time: ${elapsed}s`);
+        console.log(`[${name}] PASS Status: ${res.status} | Time: ${elapsed}s`);
         return data;
     } catch (e) {
         const elapsed = ((Date.now() - start) / 1000).toFixed(1);
-        console.log(`[${name}] ❌ FAILED after ${elapsed}s: ${e.message}`);
+        console.log(`[${name}] FAIL after ${elapsed}s: ${e.message}`);
         return null;
     }
 }
 
 async function run() {
     const domain = 'example.com';
-    const BASE = 'http://localhost:3000/functions/v1';
+    const PORT = process.env.API_PORT || 5000;
+    const BASE = `http://localhost:${PORT}/functions/v1`;
 
     const sensitiveData = await testPhase('SENSITIVE-FILES', `${BASE}/scan-sensitive-files`, {
         domain,

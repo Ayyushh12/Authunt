@@ -621,11 +621,11 @@ export function AdvancedScan({
       '',
       ...(triage
         ? [
-            '## AI triage',
+            '## Grounded triage',
             '',
             `- Provider: ${triage.provider} / ${triage.model}${triage.cached ? ' (cached)' : ''}`,
             `- Scope: ${triage.scope}`,
-            `- Mode: ${triage.aiAssisted ? 'AI-assisted, evidence-grounded' : 'Deterministic fallback (no model output used)'}`,
+            `- Mode: ${triage.aiAssisted ? 'Model-assisted, evidence-grounded' : 'Deterministic fallback (no model output used)'}`,
             '',
             triage.overview,
             '',
@@ -914,7 +914,7 @@ export function AdvancedScan({
                   disabled={isRunning}
                 >
                   <option value="1">L1 · Fast surface (~12s)</option>
-                  <option value="2">L2 · Smart mutation (~30s)</option>
+                  <option value="2">L2 · Adaptive mutation (~30s)</option>
                   <option value="3">L3 · Deep mastery (~48s)</option>
                 </select>
               </div>
@@ -1348,7 +1348,7 @@ export function AdvancedScan({
       return (
         <div className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border-card)] bg-[var(--surface-control)] px-3 py-2 text-[12px] text-muted-foreground">
           <DeveloperBoard16Regular className="h-4 w-4 text-[var(--accent-text)]" />
-          <span>AI triage has not run for this result set.</span>
+          <span>Triage summary has not run for this result set.</span>
           <button
             type="button"
             onClick={() => void requestTriage(runTokenRef.current, targetUrl)}
@@ -1375,7 +1375,7 @@ export function AdvancedScan({
       return (
         <div className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border-card)] bg-[var(--surface-control)] px-3 py-2 text-[12px] text-muted-foreground">
           <Warning16Regular className="h-4 w-4 text-warning" />
-          <span>AI triage is unavailable. Deterministic guidance remains active.</span>
+          <span>Model triage is unavailable. Deterministic guidance remains active.</span>
           <button
             type="button"
             onClick={() => void requestTriage(runTokenRef.current, targetUrl)}
@@ -1392,7 +1392,7 @@ export function AdvancedScan({
       <div className="mb-3 rounded-lg border border-[var(--accent-tint-border)] bg-[var(--accent-tint)] p-3.5 space-y-2">
         <div className="flex flex-wrap items-center gap-2">
           <DeveloperBoard16Regular className="h-4 w-4 text-[var(--accent-text)]" />
-          <span className="text-[12px] font-semibold text-[var(--accent-text)]">AI triage</span>
+          <span className="text-[12px] font-semibold text-[var(--accent-text)]">Grounded triage</span>
           <span
             className={cn(
               'rounded border px-1.5 py-0.5 text-[11.5px] font-medium',
@@ -1410,8 +1410,8 @@ export function AdvancedScan({
           <button
             type="button"
             onClick={() => void requestTriage(runTokenRef.current, targetUrl)}
-            title="Refresh AI triage"
-            aria-label="Refresh AI triage"
+            title="Refresh triage"
+            aria-label="Refresh triage"
             className="ml-auto rounded p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-subtle-hover)] hover:text-foreground"
           >
             <ArrowClockwise16Regular className="h-3.5 w-3.5" />
@@ -1447,7 +1447,7 @@ export function AdvancedScan({
           </details>
         )}
         <p className="border-t border-[var(--border-divider)] pt-2 text-[11.5px] leading-snug text-muted-foreground">
-          AI triage explains evidence only; it cannot add findings or alter severity.
+          Triage explains verified evidence only; it cannot add findings or alter severity.
         </p>
       </div>
     );

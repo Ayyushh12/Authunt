@@ -1,4 +1,4 @@
-# Logs
+# Logs and lock artifacts
 logs
 *.log
 npm-debug.log*
@@ -7,7 +7,15 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
+# Environment and deployment state
+.env
+.env.*
+!.env.example
+.vercel
+
+# Dependencies and build outputs
 node_modules
+server/node_modules
 dist
 dist-ssr
 *.local
@@ -16,7 +24,10 @@ dist-ssr
 # Downloaded reference corpus (research only, not imported)
 PayloadsAllTheThings-master/
 
-# Editor directories and files
+# Local planning and editor scratch files
+.plan/
+.claude.md/
+research/
 .vscode/*
 !.vscode/extensions.json
 .idea
