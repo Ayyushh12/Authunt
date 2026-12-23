@@ -98,7 +98,6 @@ Authunt/
 │   ├── store/              # Persisted Zustand settings store
 │   └── test/               # Vitest unit/UI/PDF regression suite
 ├── supabase/               # Legacy Deno edge functions & database migrations
-├── backup/                 # Local restore scripts and documented change sets
 └── .github/                # CI workflow, PR template, and issue templates
 ```
 

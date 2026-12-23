@@ -24,7 +24,8 @@ dist-ssr
 # Downloaded reference corpus (research only, not imported)
 PayloadsAllTheThings-master/
 
-# Local planning and editor scratch files
+# Local planning, backups, and editor scratch files
+backup/
 .plan/
 .claude.md/
 research/
